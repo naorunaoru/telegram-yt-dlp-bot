@@ -61,6 +61,34 @@ describe("TikTok patterns", () => {
 });
 
 describe("Instagram patterns", () => {
+  it.each([
+    ["https://www.instagram.com/share/BAaCca9zVD", "https://www.instagram.com/share/BAaCca9zVD"],
+    ["https://instagram.com/share/reel/BAaCca9zVD/?igsh=abc", "https://instagram.com/share/reel/BAaCca9zVD"],
+    ["https://www.instagram.com/share/p/BAaCca9zVD/", "https://www.instagram.com/share/p/BAaCca9zVD"],
+  ])("extracts Instagram share URL from %s", (url, expected) => {
+    const matches = findAllMatches(`Watch this (${url})`);
+    expect(matches).toEqual([{ url: expected, pattern: findMatch("https://www.instagram.com/reel/AbCdEfGhIjK/") }]);
+  });
+
+  it.each(["/", "?igsh=abc", "/?igsh=abc", "#fragment", ".", "/)"])(
+    "extracts a bare Instagram share ID before %s",
+    (suffix) => {
+      const share = "https://www.instagram.com/share/BAaCca9zVD";
+      expect(findAllMatches(`Watch ${share}${suffix}`).map(({ url }) => url)).toEqual([share]);
+    }
+  );
+
+  it("does not truncate a longer path to a bare Instagram share URL", () => {
+    expectNoMatch("https://www.instagram.com/share/BAaCca9zVD/extra");
+    expectNoMatch("https://www.instagram.com/share/BAaCca9zVD.extra");
+    expectNoMatch("https://www.instagram.com/share/BAaCca9zVD/(extra)");
+  });
+
+  it("does not match an empty Instagram share path", () => {
+    expectNoMatch("https://www.instagram.com/share/");
+    expectNoMatch("https://www.instagram.com/share/reel/");
+  });
+
   it("matches post URLs", () => {
     expect(findMatch("https://www.instagram.com/p/AbCdEfGhIjK/")).not.toBeNull();
   });
