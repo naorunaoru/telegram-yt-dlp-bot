@@ -960,14 +960,15 @@ const processUrl = async (
   url: string,
   pattern: (typeof patterns)[0],
   tempDir: string,
-  trace = new DownloadTrace()
+  trace = new DownloadTrace(),
+  resolvedUrl?: string
 ): Promise<DownloadResult> => {
-  const normalizedUrl = await resolveRedditShareUrl(url);
+  const normalizedUrl = resolvedUrl ?? await resolveRedditShareUrl(url);
   if (normalizedUrl !== url) {
     logger.verbose(formatLog(ctx, `Resolved Reddit share URL: ${url} -> ${normalizedUrl}`));
   }
 
-  const directRedditMediaUrls = await getRedditDirectMediaUrls(normalizedUrl);
+  const directRedditMediaUrls = await getRedditDirectMediaUrls(normalizedUrl, undefined, undefined, { alreadyResolved: true });
   if (directRedditMediaUrls.length > 0) {
     logger.verbose(
       formatLog(
@@ -1169,8 +1170,9 @@ bot.on(message("text"), async (ctx) => {
       const { url, pattern } = matches[0];
       logger.verbose(formatLog(ctx, `Processing URL: ${url}`));
 
-      // Check cache first
-      const cached = getCachedMedia(url);
+      // Share aliases use the canonical target and pass it through on a cache miss.
+      const cacheUrl = await resolveRedditShareUrl(url);
+      const cached = getCachedMedia(cacheUrl);
       if (cached && cached.files.length > 0) {
         logger.verbose(formatLog(ctx, `Cache hit for ${url}`));
         const caption = await enrichLinkCaption(cached.caption, url);
@@ -1178,7 +1180,7 @@ bot.on(message("text"), async (ctx) => {
         if (sent) {
           if (caption && caption !== url && caption !== cached.caption) {
             try {
-              updateCachedCaption(url, cached.caption, caption);
+              updateCachedCaption(cacheUrl, cached.caption, caption);
             } catch (error: any) {
               logger.verbose(formatLog(ctx, `Cache caption update failed: ${error.message}`));
             }
@@ -1189,7 +1191,7 @@ bot.on(message("text"), async (ctx) => {
         logger.verbose(formatLog(ctx, `Cache invalid for ${url}, re-downloading`));
       }
 
-      const result = await processUrl(ctx, url, pattern, tempDir, traces[0]);
+      const result = await processUrl(ctx, url, pattern, tempDir, traces[0], cacheUrl);
 
       // Convert GIFs to MP4 for proper animation support
       const processedFiles = await processMediaFiles(result.files);
@@ -1216,7 +1218,7 @@ bot.on(message("text"), async (ctx) => {
       if (extractedFiles.length > 0) {
         try {
           setCachedMedia({
-            url,
+            url: cacheUrl,
             files: extractedFiles,
             caption,
             metadata: result.metadata,

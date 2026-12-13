@@ -195,9 +195,10 @@ export const resolveRedditShareUrl = async (
 export const getRedditDirectMediaUrls = async (
   url: string,
   fetchImpl: typeof fetch = fetch,
-  env: Record<string, string | undefined> = process.env
+  env: Record<string, string | undefined> = process.env,
+  options: { alreadyResolved?: boolean } = {}
 ): Promise<string[]> => {
-  const canonicalUrl = await resolveRedditShareUrl(url, fetchImpl, env);
+  const canonicalUrl = options.alreadyResolved ? url : await resolveRedditShareUrl(url, fetchImpl, env);
   if (!REDDIT_POST_URL_RE.test(canonicalUrl)) {
     return [];
   }
