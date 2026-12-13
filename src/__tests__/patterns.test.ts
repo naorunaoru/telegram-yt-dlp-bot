@@ -61,6 +61,34 @@ describe("TikTok patterns", () => {
 });
 
 describe("Instagram patterns", () => {
+  it.each([
+    ["https://www.instagram.com/share/BAaCca9zVD", "https://www.instagram.com/share/BAaCca9zVD"],
+    ["https://instagram.com/share/reel/BAaCca9zVD/?igsh=abc", "https://instagram.com/share/reel/BAaCca9zVD"],
+    ["https://www.instagram.com/share/p/BAaCca9zVD/", "https://www.instagram.com/share/p/BAaCca9zVD"],
+  ])("extracts Instagram share URL from %s", (url, expected) => {
+    const matches = findAllMatches(`Watch this (${url})`);
+    expect(matches).toEqual([{ url: expected, pattern: findMatch("https://www.instagram.com/reel/AbCdEfGhIjK/") }]);
+  });
+
+  it.each(["/", "?igsh=abc", "/?igsh=abc", "#fragment", ".", "/)"])(
+    "extracts a bare Instagram share ID before %s",
+    (suffix) => {
+      const share = "https://www.instagram.com/share/BAaCca9zVD";
+      expect(findAllMatches(`Watch ${share}${suffix}`).map(({ url }) => url)).toEqual([share]);
+    }
+  );
+
+  it("does not truncate a longer path to a bare Instagram share URL", () => {
+    expectNoMatch("https://www.instagram.com/share/BAaCca9zVD/extra");
+    expectNoMatch("https://www.instagram.com/share/BAaCca9zVD.extra");
+    expectNoMatch("https://www.instagram.com/share/BAaCca9zVD/(extra)");
+  });
+
+  it("does not match an empty Instagram share path", () => {
+    expectNoMatch("https://www.instagram.com/share/");
+    expectNoMatch("https://www.instagram.com/share/reel/");
+  });
+
   it("matches post URLs", () => {
     expect(findMatch("https://www.instagram.com/p/AbCdEfGhIjK/")).not.toBeNull();
   });
@@ -134,6 +162,40 @@ describe("YouTube patterns", () => {
   });
 });
 
+describe("Bilibili patterns", () => {
+  it("matches BV video URLs", () => {
+    expect(findMatch("https://www.bilibili.com/video/BV1xx411c7mD/")).not.toBeNull();
+  });
+
+  it("matches localized video URLs with query parameters", () => {
+    expect(
+      findMatch(
+        "https://www.bilibili.com/en/video/BV1KMHQ6LEsr/?trackid=web_pegasus_0.router-web-pegasus-2479516-sm4rx.1792623678612.369&spm_id_from=333.1007.tianma.2-1-6.click"
+      )
+    ).not.toBeNull();
+  });
+
+  it("matches av video URLs", () => {
+    expect(findMatch("https://bilibili.com/video/av170001")).not.toBeNull();
+  });
+
+  it("matches b23 short URLs", () => {
+    expect(findMatch("https://b23.tv/AbCdEf")).not.toBeNull();
+  });
+
+  it("extracts only the Bilibili URL when followed by text or another URL", () => {
+    const text = "https://www.bilibili.com/video/BV1xx411c7mD/?p=2 and https://b23.tv/AbCdEf?share=1 done";
+    expect(findAllMatches(text).map(({ url }) => url)).toEqual([
+      "https://www.bilibili.com/video/BV1xx411c7mD/?p=2",
+      "https://b23.tv/AbCdEf?share=1",
+    ]);
+  });
+
+  it("does not match Bilibili non-video pages", () => {
+    expectNoMatch("https://www.bilibili.com/");
+  });
+});
+
 describe("Reddit patterns", () => {
   it("matches standard post URLs", () => {
     expect(findMatch("https://www.reddit.com/r/funny/comments/abc123/some_title")).not.toBeNull();
@@ -163,6 +225,20 @@ describe("Twitter/X patterns", () => {
 
   it("matches x.com URLs", () => {
     expect(findMatch("https://x.com/user/status/1234567890")).not.toBeNull();
+  });
+
+  it("matches fixupx.com URLs", () => {
+    expect(
+      findMatch("https://fixupx.com/Wild_SPb/status/2099587669063823614")
+    ).not.toBeNull();
+  });
+
+  it("matches www.fixupx.com URLs", () => {
+    expect(findMatch("https://www.fixupx.com/user/status/1234567890")).not.toBeNull();
+  });
+
+  it("does not match fixupx lookalike hostnames", () => {
+    expectNoMatch("https://fixupx.com.evil.example/user/status/1234567890");
   });
 
   it("does not match profile URLs", () => {

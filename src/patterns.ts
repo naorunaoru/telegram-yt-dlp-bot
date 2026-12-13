@@ -13,7 +13,7 @@ const tiktokPattern: PatternConfig = {
 
 const instagramPattern: PatternConfig = {
   regex:
-    /https?:\/\/(?:www\.)?(?:dd)?instagram\.com(?:\/[^\/]+)?\/(?:(?:p|tv|reels?)\/[^\/?#&]+|stories\/[^\/]+\/\d+)/gi,
+    /https?:\/\/(?:www\.)?(?:dd)?instagram\.com\/(?:(?:[^\/]+\/)?(?:(?:p|tv|reels?)\/[^\/?#&]+|stories\/[^\/]+\/\d+)|share\/(?!p\/|reels?\/|tv\/|stories\/)[\w-]+(?=\/?(?:[?#\s<>]|[.,!;:)\]}"']+(?=\s|$)|$)))/gi,
   flags: [
     "-f",
     "(bv*[vcodec~='^((he|a)vc|h26[45])'][filesize<30M]+ba) / (bv*[filesize<30M]+ba/b)",
@@ -46,6 +46,17 @@ const youtubePattern: PatternConfig = {
     metadata.title ? `${metadata.title}\n\n${url}` : undefined,
 };
 
+const bilibiliPattern: PatternConfig = {
+  regex:
+    /https?:\/\/(?:(?:www\.)?bilibili\.com\/(?:[a-z]{2}\/)?video\/(?:BV[\w]+|av\d+)|b23\.tv\/[\w-]+)(?:[/?#&][^\s<>"']*)?/gi,
+  flags: [
+    "-f",
+    "(bv*[vcodec~='^((he|a)vc|h26[45])'][filesize<30M]+ba) / (bv*[filesize<30M]+ba/b)",
+  ],
+  formatMetadata: (metadata, url) =>
+    metadata.title ? `${metadata.title}\n\n${url}` : undefined,
+};
+
 const redditPattern: PatternConfig = {
   regex:
     /https?:\/\/(?:\w+\.)?reddit(?:media)?\.com\/(?:(?:r|user)\/[^/]+\/)?(?:(?:comments\/[^/]+\/[^/]+)|(?:s\/[^/?#&]+))/gi,
@@ -59,7 +70,8 @@ const redditPattern: PatternConfig = {
 };
 
 const twitterPattern: PatternConfig = {
-  regex: /https?:\/\/((?:twitter|x)\.com)\/[a-zA-Z0-9_]+\/status\/\d+/gi,
+  regex:
+    /https?:\/\/(?:(?:twitter|x)\.com|(?:www\.)?fixupx\.com)\/[a-zA-Z0-9_]+\/status\/\d+/gi,
   flags: [
     "-f",
     "(bv*[vcodec~='^((he|a)vc|h26[45])'][filesize<30M]+ba) / (bv*[filesize<30M]+ba/b)",
@@ -73,6 +85,7 @@ export const patterns = [
   instagramPattern,
   ytShortsPattern,
   youtubePattern,
+  bilibiliPattern,
   redditPattern,
   twitterPattern,
 ];

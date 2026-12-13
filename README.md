@@ -5,6 +5,52 @@ links. For X/Twitter posts that both native extractors cannot see, it makes one
 last metadata request to FxTwitter and downloads only returned `twimg.com`
 media URLs. Set `FXTWITTER_FALLBACK_ENABLED=false` to disable this fallback.
 
+For Reddit posts and share links, the bot normally tries both native extractors
+before vxreddit. If gallery-dl explicitly reports a Reddit network-security block
+or authentication requirement, vxreddit is tried immediately instead of waiting
+for another native attempt. If vxreddit fails, yt-dlp still gets its chance; the
+provider is never attempted twice for the same URL. Transient errors keep the
+normal downloader order and retry behavior. The fallback requests a legacy embed
+from `vxreddit.com` and downloads the returned images,
+galleries (up to 10 items), or playable video. Video/audio muxing uses vxreddit's
+proxy. Requests to the service and media hosts do not send account cookies.
+Only approved HTTPS Reddit media hosts and the verified vxreddit video renderer
+are accepted; redirects are revalidated and downloads respect Telegram size limits.
+Set `VXREDDIT_FALLBACK_ENABLED=false` to disable this fallback. Successful rescues
+appear as **vxReddit** in backend analytics and recent activity. Service failures
+remain best-effort; they do not guarantee access to private or removed posts.
+
+Video links from Bilibili (`bilibili.com/video/BV...`, `av...`, and `b23.tv`)
+are downloaded through yt-dlp as well.
+
+## Logging
+
+Set `LOG_LEVEL` in the bot's `.env` or container environment:
+
+- `info` (default): startup messages, downloader version changes, warnings and errors.
+- `warn`: warnings and errors only.
+- `error`: errors only.
+- `verbose`: full diagnostics, including per-URL processing, cache activity,
+  fallback attempts, raw downloader output and updater progress. These logs
+  can contain URLs, metadata and Telegram IDs; enable only when troubleshooting.
+
+An unset or unrecognized value uses `info`. The level does not change Telegram
+replies (`VERBOSE_GROUPS`) or the admin dashboard's stored analytics. For Docker,
+recreate the container after changing its environment. Errors emitted directly
+by the runtime or container tools can still appear.
+
+## Anonymous Instagram downloads
+
+The Docker image and downloader updater install `yt-dlp[default,curl-cffi]`.
+This enables browser impersonation, which yt-dlp's Instagram extractor selects
+automatically for anonymous requests. No global `--impersonate` flag is needed.
+Verify availability with `yt-dlp --list-impersonate-targets`.
+
+Keep cookie settings unset to avoid making requests with a personal account.
+Logged-in cookies can expose that account to challenges or bans. Anonymous
+access remains subject to Instagram's restrictions and rate limits; this does
+not guarantee access to photo carousels, private posts, or age-gated media.
+
 ## Reddit and Instagram authentication
 
 Reddit and Instagram often reject anonymous downloader traffic. For Docker
