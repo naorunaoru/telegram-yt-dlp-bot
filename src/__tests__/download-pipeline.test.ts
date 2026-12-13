@@ -1,4 +1,5 @@
 import { createLogger } from "../helpers/logger";
+import { isBilibiliShortUrl, isBilibiliVideoUrl } from '../helpers/bilibili';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
@@ -6,7 +7,6 @@ import { describe, expect, it, vi } from 'vitest';
 import { DownloadTrace } from '../helpers/download-attribution';
 import { isDefinitiveRedditBlock } from '../helpers/downloader-errors';
 import { isVxRedditSupported } from '../helpers/vxreddit';
-import { isBilibiliShortUrl, isBilibiliVideoUrl } from '../helpers/bilibili';
 
 const main = readFileSync('src/main.ts', 'utf8');
 const code = ts.transpileModule(main.slice(main.indexOf('const processUrl = async'), main.indexOf('/**\n * Build caption')), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
@@ -33,25 +33,6 @@ function pipeline(overrides: Record<string, unknown> = {}) {
 }
 
 describe('real processUrl attribution wiring', () => {
-  it('attributes a resolved Bilibili short link to yt-dlp without trying gallery-dl', async () => {
-    const target = 'https://www.bilibili.com/zh-Hans/video/BV1YGp163Epg/?p=2';
-    const { run, context } = pipeline({
-      resolveBilibiliShortUrl: vi.fn(async () => target),
-      processVideo: vi.fn(async () => ({ path: '/tmp/video.mp4', metadata: {} })),
-    });
-    const trace = new DownloadTrace();
-    await run({}, 'https://b23.tv/BV1YGp163Epg', {}, '/tmp', trace);
-    expect(context.downloadWithGalleryDl).not.toHaveBeenCalled();
-    expect(context.processVideo).toHaveBeenCalledWith({}, target, {}, '/tmp');
-    expect(trace.attribution()).toMatchObject({ source: 'yt-dlp', is_fallback: false });
-  });
-
-  it('does not pass an unresolved short redirect to a generic downloader', async () => {
-    const { run, context } = pipeline();
-    await expect(run({}, 'https://b23.tv/BV1YGp163Epg', {}, '/tmp', new DownloadTrace())).rejects.toThrow('full Bilibili video URL');
-    expect(context.downloadWithGalleryDl).not.toHaveBeenCalled();
-    expect(context.processVideo).not.toHaveBeenCalled();
-  });
   it('does not log a recovered backend failure at the default level', async () => {
     const output = { log: vi.fn(), warn: vi.fn(), error: vi.fn() };
     const { run } = pipeline({
@@ -212,5 +193,27 @@ describe('real processUrl attribution wiring', () => {
     expect(trace.attribution()).toMatchObject({ source: 'fxtwitter', is_fallback: true, attempts: [
       { source: 'gallery-dl', outcome: 'failed' }, { source: 'yt-dlp', outcome: 'failed' }, { source: 'fxtwitter', outcome: 'success' },
     ] });
+  });
+});
+
+describe('Bilibili routing in processUrl', () => {
+  it('attributes a resolved Bilibili short link to yt-dlp without trying gallery-dl', async () => {
+    const target = 'https://www.bilibili.com/zh-Hans/video/BV1YGp163Epg/?p=2';
+    const { run, context } = pipeline({
+      resolveBilibiliShortUrl: vi.fn(async () => target),
+      processVideo: vi.fn(async () => ({ path: '/tmp/video.mp4', metadata: {} })),
+    });
+    const trace = new DownloadTrace();
+    await run({}, 'https://b23.tv/BV1YGp163Epg', {}, '/tmp', trace);
+    expect(context.downloadWithGalleryDl).not.toHaveBeenCalled();
+    expect(context.processVideo).toHaveBeenCalledWith({}, target, {}, '/tmp');
+    expect(trace.attribution()).toMatchObject({ source: 'yt-dlp', is_fallback: false });
+  });
+
+  it('does not pass an unresolved short redirect to a generic downloader', async () => {
+    const { run, context } = pipeline();
+    await expect(run({}, 'https://b23.tv/BV1YGp163Epg', {}, '/tmp', new DownloadTrace())).rejects.toThrow('full Bilibili video URL');
+    expect(context.downloadWithGalleryDl).not.toHaveBeenCalled();
+    expect(context.processVideo).not.toHaveBeenCalled();
   });
 });

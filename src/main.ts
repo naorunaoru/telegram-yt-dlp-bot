@@ -6,6 +6,7 @@ import { message } from "telegraf/filters";
 import fs from "fs";
 import path from "path";
 import { spawn } from "child_process";
+import { isBilibiliShortUrl, isBilibiliVideoUrl, resolveBilibiliShortUrl } from "./helpers/bilibili";
 
 import { logger } from "./helpers/logger";
 import { patterns } from "./patterns";
@@ -13,7 +14,6 @@ import { truncateWithEllipsis } from "./helpers/text";
 import { getGalleryDlCliOptionsFromEnv } from "./helpers/gallerydl";
 import { getYtDlpCliOptionsFromEnv } from "./helpers/ytdlp-options";
 import { getRedditDirectMediaUrls, resolveRedditShareUrl } from "./helpers/reddit";
-import { isBilibiliShortUrl, isBilibiliVideoUrl, resolveBilibiliShortUrl } from "./helpers/bilibili";
 import { explainDownloadFailure, isDefinitiveRedditBlock } from "./helpers/downloader-errors";
 import { reactSadOnFailure } from "./helpers/reactions";
 import { getFxTwitterFallback, isFxTwitterUrl } from "./helpers/fxtwitter";
@@ -963,12 +963,9 @@ const processUrl = async (
   tempDir: string,
   trace = new DownloadTrace()
 ): Promise<DownloadResult> => {
-  const normalizedUrl = await resolveBilibiliShortUrl(await resolveRedditShareUrl(url));
-  if (isBilibiliShortUrl(normalizedUrl)) {
-    throw new Error("Could not resolve this Bilibili short link. Try the full Bilibili video URL.");
-  }
+  const normalizedUrl = await resolveRedditShareUrl(url);
   if (normalizedUrl !== url) {
-    logger.verbose(formatLog(ctx, `Resolved share URL: ${url} -> ${normalizedUrl}`));
+    logger.verbose(formatLog(ctx, `Resolved Reddit share URL: ${url} -> ${normalizedUrl}`));
   }
 
   const directRedditMediaUrls = await getRedditDirectMediaUrls(normalizedUrl);
@@ -1011,10 +1008,11 @@ const processUrl = async (
   };
 
   let galleryDlError: Error | undefined;
+  const bilibiliShort = isBilibiliShortUrl(normalizedUrl);
   const bilibiliVideo = isBilibiliVideoUrl(normalizedUrl);
 
   // Bilibili videos use yt-dlp's extractor and format selection directly.
-  if (!bilibiliVideo) {
+  if (!bilibiliShort && !bilibiliVideo) {
     try {
       const result = await trace.run("gallery-dl", () => downloadWithGalleryDl(ctx, normalizedUrl, tempDir), result => result.files.length > 0);
       if (result.files.length > 0) {
@@ -1033,11 +1031,15 @@ const processUrl = async (
     }
   }
 
-  logger.verbose(formatLog(ctx, `${bilibiliVideo ? "Using" : "Falling back to"} yt-dlp for ${normalizedUrl}`));
+  const downloadUrl = bilibiliShort ? await resolveBilibiliShortUrl(normalizedUrl) : normalizedUrl;
+  if (bilibiliShort && !isBilibiliVideoUrl(downloadUrl)) {
+    throw new Error("Could not resolve this Bilibili short link. Try the full Bilibili video URL.");
+  }
+  logger.verbose(formatLog(ctx, `${bilibiliShort || bilibiliVideo ? "Using" : "Falling back to"} yt-dlp for ${downloadUrl}`));
 
   try {
     const { path: videoPath, metadata } = await trace.run("yt-dlp", async () => {
-      const result = await processVideo(ctx, normalizedUrl, pattern, tempDir);
+      const result = await processVideo(ctx, downloadUrl, pattern, tempDir);
       fs.statSync(result.path);
       return result;
     }, result => Boolean(result.path));
