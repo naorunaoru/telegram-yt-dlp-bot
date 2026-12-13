@@ -4,7 +4,13 @@
 
 set -e
 
-echo "Starting telegram-grabber-bot..."
+verbose() {
+    if [ "${LOG_LEVEL:-}" = "verbose" ]; then
+        printf '%s\n' "$*"
+    fi
+}
+
+verbose "Starting telegram-grabber-bot..."
 
 prepare_cookie_file() {
     var_name="$1"
@@ -29,7 +35,7 @@ prepare_cookie_file() {
     cp "$cookie_file" "$prepared_file"
     chmod 600 "$prepared_file"
     export "$var_name=$prepared_file"
-    echo "Prepared writable cookie file for $var_name at $prepared_file"
+    verbose "Prepared writable cookie file for $var_name at $prepared_file"
 }
 
 prepare_cookie_file DOWNLOADER_COOKIES_FILE
@@ -45,24 +51,33 @@ if [ "$DOWNLOADERS_AUTO_UPDATE" = "true" ]; then
     # Set default cron schedule (every 24 hours at minute 0)
     DOWNLOADERS_UPDATE_CRON=${DOWNLOADERS_UPDATE_CRON:-${YTDLP_UPDATE_CRON:-"0 */24 * * *"}}
 
-    echo "Setting up cron for downloader updates with schedule: $DOWNLOADERS_UPDATE_CRON"
+    verbose "Setting up cron for downloader updates with schedule: $DOWNLOADERS_UPDATE_CRON"
 
     # Create crontab entry
     # Redirect output to Docker logs (stdout/stderr)
-    echo "$DOWNLOADERS_UPDATE_CRON /usr/src/app/scripts/update-downloaders.sh >> /proc/1/fd/1 2>> /proc/1/fd/2" > /etc/crontabs/root
+    # Cron jobs may not inherit the container environment. Only embed known levels.
+    case "${LOG_LEVEL:-}" in
+        verbose|warn|error) cron_log_level=$LOG_LEVEL ;;
+        *) cron_log_level=info ;;
+    esac
+    echo "$DOWNLOADERS_UPDATE_CRON LOG_LEVEL=$cron_log_level /usr/src/app/scripts/update-downloaders.sh >> /proc/1/fd/1 2>> /proc/1/fd/2" > /etc/crontabs/root
 
     # Start crond in the background
     crond -b -l 2
 
-    echo "Cron daemon started"
+    verbose "Cron daemon started"
 
     # Run initial update check on startup
-    echo "Running initial downloader update check..."
-    /usr/src/app/scripts/update-downloaders.sh || echo "Initial update check failed, continuing anyway..."
+    verbose "Running initial downloader update check..."
+    /usr/src/app/scripts/update-downloaders.sh || echo "Initial update check failed, continuing anyway..." >&2
 else
-    echo "Downloader auto-update is disabled"
+    verbose "Downloader auto-update is disabled"
 fi
 
 # Start the bot
-echo "Starting bot..."
-exec npm start
+if [ "${LOG_LEVEL:-}" = "verbose" ]; then
+    echo "Starting bot..."
+    exec npm start
+fi
+# Start Node directly to omit npm's banner without suppressing startup errors.
+exec node dist/main.js

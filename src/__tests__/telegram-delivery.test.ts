@@ -1,3 +1,4 @@
+import { createLogger } from "../helpers/logger";
 import { readFileSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { createServer, Agent } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -20,7 +21,7 @@ function setup() {
   const { sendMediaAlbum, sendCachedMedia } = runInNewContext(code + '\n({sendMediaAlbum, sendCachedMedia});', {
     path, fs: { createReadStream: vi.fn(() => ({ consumed: false })) },
     withTelegramRetry: (send: () => Promise<unknown>, options: object) => withTelegramRetry(send, { ...options, sleep }),
-    isTelegramServerError, console: { error: vi.fn(), warn: vi.fn() },
+    isTelegramServerError, logger: createLogger({ log: vi.fn(), warn: vi.fn(), error: vi.fn() }, {}),
     formatLog: (_ctx: unknown, text: string) => text,
     MAX_MEDIA_GROUP: 10,
     chunkArray: (items: unknown[], size: number) => Array.from({length: Math.ceil(items.length / size)}, (_, i) => items.slice(i * size, (i + 1) * size)),

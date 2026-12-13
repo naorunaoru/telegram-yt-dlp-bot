@@ -1,3 +1,4 @@
+import { logger } from "./helpers/logger";
 import Database from "better-sqlite3";
 import fs from "fs";
 import path from "path";
@@ -85,7 +86,7 @@ export function initAnalytics(dbPath: string): void {
     if (!columns.has(name)) db.exec(`ALTER TABLE events ADD COLUMN ${name} ${type}`);
   }
 
-  console.log("Analytics initialized");
+  logger.verbose("Analytics initialized");
 }
 
 /**

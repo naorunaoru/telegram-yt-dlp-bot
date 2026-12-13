@@ -1,3 +1,4 @@
+import { createLogger } from "../helpers/logger";
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
@@ -24,11 +25,36 @@ function pipeline(overrides: Record<string, unknown> = {}) {
     fs: { statSync: () => ({ size: 100 }) }, getMediaType: () => 'video',
     ...overrides,
   };
+  Object.assign(context, { logger: createLogger(context.console as Console, context.process.env) });
   const run = runInNewContext(code + '\nprocessUrl;', context);
   return { run, context };
 }
 
 describe('real processUrl attribution wiring', () => {
+  it('does not log a recovered backend failure at the default level', async () => {
+    const output = { log: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const { run } = pipeline({
+      console: output,
+      processVideo: async () => ({ path: '/tmp/video.mp4', metadata: {} }),
+    });
+    await run({}, 'https://example.com/video', {}, '/tmp', new DownloadTrace());
+    expect(output.log).not.toHaveBeenCalled();
+    expect(output.warn).not.toHaveBeenCalled();
+    expect(output.error).not.toHaveBeenCalled();
+  });
+
+  it('restores fallback diagnostics in verbose mode', async () => {
+    const output = { log: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const { run } = pipeline({
+      console: output,
+      process: { env: { LOG_LEVEL: 'verbose' } },
+      processVideo: async () => ({ path: '/tmp/video.mp4', metadata: {} }),
+    });
+    await run({}, 'https://example.com/video', {}, '/tmp', new DownloadTrace());
+    expect(output.log).toHaveBeenCalledWith(expect.stringContaining('gallery-dl failed'));
+    expect(output.log).toHaveBeenCalledWith('Falling back to yt-dlp for https://example.com/video');
+  });
+
   it('still runs yt-dlp if the early provider request fails', async () => {
     const { run } = pipeline({
       downloadWithGalleryDl: async () => { throw new Error('Login required'); },
