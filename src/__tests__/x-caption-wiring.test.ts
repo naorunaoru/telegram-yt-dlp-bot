@@ -1,3 +1,4 @@
+import { logger } from "../helpers/logger";
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
@@ -36,7 +37,7 @@ it.each([[true, ''], [false, ''], [true, '\n\n(some content could not be downloa
     findAllMatches: () => [{ url, pattern: {} }], DownloadTrace,
     getCachedMedia: () => cached, sendCachedMedia, updateCachedCaption, processUrl,
     trackChatActivity: () => {}, createTempDir: () => '/tmp/unused', cleanupTempDir: () => {},
-    setInterval: () => 1, clearInterval: () => {}, formatLog: () => '', console: { log: vi.fn() },
+    setInterval: () => 1, clearInterval: () => {}, formatLog: () => '', logger,
   });
   const ctx = { message: { text: url, message_id: 1 }, sendChatAction: async () => {} };
   await handler(ctx);

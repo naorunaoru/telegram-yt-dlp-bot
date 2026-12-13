@@ -23,6 +23,22 @@ remain best-effort; they do not guarantee access to private or removed posts.
 Video links from Bilibili (`bilibili.com/video/BV...`, `av...`, and `b23.tv`)
 are downloaded through yt-dlp as well.
 
+## Logging
+
+Set `LOG_LEVEL` in the bot's `.env` or container environment:
+
+- `info` (default): startup messages, downloader version changes, warnings and errors.
+- `warn`: warnings and errors only.
+- `error`: errors only.
+- `verbose`: full diagnostics, including per-URL processing, cache activity,
+  fallback attempts, raw downloader output and updater progress. These logs
+  can contain URLs, metadata and Telegram IDs; enable only when troubleshooting.
+
+An unset or unrecognized value uses `info`. The level does not change Telegram
+replies (`VERBOSE_GROUPS`) or the admin dashboard's stored analytics. For Docker,
+recreate the container after changing its environment. Errors emitted directly
+by the runtime or container tools can still appear.
+
 ## Anonymous Instagram downloads
 
 The Docker image and downloader updater install `yt-dlp[default,curl-cffi]`.
