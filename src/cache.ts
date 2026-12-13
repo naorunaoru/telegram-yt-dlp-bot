@@ -1,3 +1,4 @@
+import { logger } from "./helpers/logger";
 import Database from "better-sqlite3";
 import fs from "fs";
 import path from "path";
@@ -91,7 +92,7 @@ export function initCache(config: CacheConfig): void {
     CREATE INDEX IF NOT EXISTS idx_cache_entries_last_used ON cache_entries(last_used_at);
   `);
 
-  console.log(`Cache initialized at ${dbPath}`);
+  logger.verbose(`Cache initialized at ${dbPath}`);
 }
 
 /**
@@ -256,7 +257,7 @@ export function evictOldEntries(maxEntries: number): number {
     .run(toDelete);
 
   if (result.changes > 0) {
-    console.log(`Cache eviction: removed ${result.changes} old entries`);
+    logger.verbose(`Cache eviction: removed ${result.changes} old entries`);
   }
 
   return result.changes;

@@ -1,3 +1,4 @@
+import { logger } from "../helpers/logger";
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
@@ -37,7 +38,7 @@ it.each([[true, ''], [false, ''], [true, '\n\n(some content could not be downloa
     findAllMatches: () => [{ url, pattern: {} }], DownloadTrace,
     redditMediaCacheKey: (value: string) => value, getCachedMedia: () => cached, sendCachedMedia, updateCachedCaption, processUrl,
     trackChatActivity: () => {}, createTempDir: () => '/tmp/unused', cleanupTempDir: () => {},
-    setInterval: () => 1, clearInterval: () => {}, formatLog: () => '', console: { log: vi.fn() },
+    setInterval: () => 1, clearInterval: () => {}, formatLog: () => '', resolveRedditShareUrl: async (url: string) => url, logger,
   });
   const ctx = { message: { text: url, message_id: 1 }, sendChatAction: async () => {} };
   await handler(ctx);
@@ -66,7 +67,7 @@ it('ignores a legacy parent-image cache entry for a Reddit share link', async ()
     processMediaFiles: pass, filterByTelegramLimits: pass, buildCaption: () => share,
     sendMediaAlbum: async () => [{ telegram_file_id: 'comment' }], setCachedMedia,
     trackChatActivity: () => {}, createTempDir: () => '/tmp/unused', cleanupTempDir: () => {},
-    setInterval: () => 1, clearInterval: () => {}, formatLog: () => '', console: { log: vi.fn() },
+    setInterval: () => 1, clearInterval: () => {}, formatLog: () => '', resolveRedditShareUrl: async (url: string) => url, logger,
   });
   await handler({ message: { text: share, message_id: 1 }, sendChatAction: async () => {} });
   expect(sendCachedMedia).not.toHaveBeenCalled();

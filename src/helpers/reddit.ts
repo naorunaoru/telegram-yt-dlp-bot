@@ -72,8 +72,11 @@ export const getRedditComment = (url: string): { prefix: string; postId: string;
 };
 
 // Older entries may contain the parent post's media for a comment or share link.
-export const redditMediaCacheKey = (url: string): string =>
-  isRedditShareUrl(url) || getRedditComment(url) ? `reddit-target:v2:${url}` : url;
+export const redditMediaCacheKey = (url: string): string => {
+  const comment = getRedditComment(url);
+  if (comment) return `reddit-target:v2:comment:${comment.postId}:${comment.commentId}`;
+  return isRedditShareUrl(url) ? `reddit-target:v2:${url}` : url;
+};
 
 const collectRichtextMediaIds = (value: unknown, ids: string[] = []): string[] => {
   if (Array.isArray(value)) {
@@ -153,36 +156,47 @@ const findRedditComment = (value: unknown, commentId: string): RedditCommentData
   return undefined;
 };
 
-/**
- * Resolve Reddit share URLs (/s/...) to their canonical post URLs.
- * gallery-dl's RedditRedirectExtractor currently exits successfully after the
- * redirect but does not download anything, which makes the bot fall back to
- * plain yt-dlp. A normal fetch with redirects followed still exposes the final
- * canonical URL even when Reddit serves a verification page.
- */
+const isFirstPartyReddit = (url: URL): boolean =>
+  url.protocol === "https:" && /^(?:(?:www|old|m)\.)?reddit(?:media)?\.com$/.test(url.hostname) &&
+  !url.username && !url.password && !url.port;
+
+/** Resolve only first-party redirects; stop as soon as Reddit reveals the permalink. */
 export const resolveRedditShareUrl = async (
   url: string,
   fetchImpl: typeof fetch = fetch,
   env: Record<string, string | undefined> = process.env
 ): Promise<string> => {
-  if (!isRedditShareUrl(url)) {
-    return url;
-  }
+  if (!isRedditShareUrl(url)) return url;
 
-  try {
-    const headers = getRedditFetchHeadersFromEnv(env);
-    const response = await fetchImpl(url, {
-      redirect: "follow",
-      ...(headers ? { headers } : {}),
-    });
+  const original = new URL(url);
+  original.protocol = "https:";
+  if (!isFirstPartyReddit(original)) return url;
+  const alternate = new URL(original);
+  alternate.hostname = original.hostname === "old.reddit.com" ? "www.reddit.com" : "old.reddit.com";
+  const headers = getRedditFetchHeadersFromEnv(env);
+  const visited = new Set<string>();
 
-    if (response.url && (getRedditComment(response.url) || REDDIT_POST_URL_RE.test(response.url))) {
-      return stripTrackingParams(response.url);
+  for (const candidate of [original, alternate]) {
+    const signal = AbortSignal.timeout(3_000);
+    try {
+      let current = candidate;
+      for (let hop = 0; hop < 3 && !visited.has(current.href); hop++) {
+        visited.add(current.href);
+        const response = await fetchImpl(current.href, { redirect: "manual", signal, ...(headers ? { headers } : {}) });
+        const location = response.headers.get("location");
+        await response.body?.cancel();
+        if (![301, 302, 303, 307, 308].includes(response.status) || !location) break;
+        const next = new URL(location, current);
+        if (!isFirstPartyReddit(next)) break;
+        if (getRedditComment(next.href) || REDDIT_POST_URL_RE.test(next.href)) return stripTrackingParams(next.href);
+        const gallery = /^\/gallery\/([a-z0-9]+)\/?$/i.exec(next.pathname);
+        if (gallery) return `https://www.reddit.com/comments/${gallery[1]}/`;
+        current = next;
+      }
+    } catch {
+      // Try the other first-party host before treating the share as unresolved.
     }
-  } catch {
-    // Best-effort normalization only; fall back to original URL.
   }
-
   return url;
 };
 
@@ -194,9 +208,10 @@ export const resolveRedditShareUrl = async (
 export const getRedditDirectMediaUrls = async (
   url: string,
   fetchImpl: typeof fetch = fetch,
-  env: Record<string, string | undefined> = process.env
+  env: Record<string, string | undefined> = process.env,
+  options: { alreadyResolved?: boolean } = {}
 ): Promise<string[]> => {
-  const canonicalUrl = await resolveRedditShareUrl(url, fetchImpl, env);
+  const canonicalUrl = options.alreadyResolved ? url : await resolveRedditShareUrl(url, fetchImpl, env);
   const commentTarget = getRedditComment(canonicalUrl);
   if (!commentTarget && !REDDIT_POST_URL_RE.test(canonicalUrl)) {
     return [];

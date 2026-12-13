@@ -1,3 +1,4 @@
+import { createLogger } from "../helpers/logger";
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
@@ -25,6 +26,7 @@ function pipeline(overrides: Record<string, unknown> = {}) {
     fs: { statSync: () => ({ size: 100 }) }, getMediaType: () => 'video',
     ...overrides,
   };
+  Object.assign(context, { logger: createLogger(context.console as Console, context.process.env) });
   const run = runInNewContext(code + '\nprocessUrl;', context);
   return { run, context };
 }
@@ -54,13 +56,37 @@ describe('real processUrl attribution wiring', () => {
     const { run, context } = pipeline({ getRedditDirectMediaUrls, getVxRedditFallback, downloadVxRedditMedia: async () => [photo] });
     const trace = new DownloadTrace();
     expect((await run({}, comment, {}, '/tmp', trace)).files).toEqual([photo]);
-    expect(getRedditDirectMediaUrls).toHaveBeenCalledWith(comment);
+    expect(getRedditDirectMediaUrls).toHaveBeenCalledWith(comment, undefined, undefined, { alreadyResolved: true });
     expect(getVxRedditFallback).toHaveBeenCalledWith(comment);
     expect(context.downloadWithGalleryDl).not.toHaveBeenCalled();
     expect(context.processVideo).not.toHaveBeenCalled();
     expect(trace.attribution()).toEqual({ source: 'vxreddit', is_fallback: true, attempts: [
       { source: 'reddit-direct', outcome: 'empty' }, { source: 'vxreddit', outcome: 'success' },
     ] });
+  });
+
+  it('does not log a recovered backend failure at the default level', async () => {
+    const output = { log: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const { run } = pipeline({
+      console: output,
+      processVideo: async () => ({ path: '/tmp/video.mp4', metadata: {} }),
+    });
+    await run({}, 'https://example.com/video', {}, '/tmp', new DownloadTrace());
+    expect(output.log).not.toHaveBeenCalled();
+    expect(output.warn).not.toHaveBeenCalled();
+    expect(output.error).not.toHaveBeenCalled();
+  });
+
+  it('restores fallback diagnostics in verbose mode', async () => {
+    const output = { log: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const { run } = pipeline({
+      console: output,
+      process: { env: { LOG_LEVEL: 'verbose' } },
+      processVideo: async () => ({ path: '/tmp/video.mp4', metadata: {} }),
+    });
+    await run({}, 'https://example.com/video', {}, '/tmp', new DownloadTrace());
+    expect(output.log).toHaveBeenCalledWith(expect.stringContaining('gallery-dl failed'));
+    expect(output.log).toHaveBeenCalledWith('Falling back to yt-dlp for https://example.com/video');
   });
 
   it('still runs yt-dlp if the early provider request fails', async () => {

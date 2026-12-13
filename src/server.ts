@@ -1,3 +1,4 @@
+import { logger } from "./helpers/logger";
 import http from "http";
 import crypto from "crypto";
 import fs from "fs";
@@ -199,7 +200,7 @@ export function startServer(token: string, port: number = 49152): http.Server {
             sendJson(res, { error: "Not found" }, 404);
         }
       } catch (err: any) {
-        console.error(`API error: ${err.message}`);
+        logger.error(`API error: ${err.message}`);
         sendJson(res, { error: "Internal server error" }, 500);
       }
       return;
@@ -209,7 +210,7 @@ export function startServer(token: string, port: number = 49152): http.Server {
   });
 
   server.listen(port, () => {
-    console.log(`Admin server running on port ${port}`);
+    logger.info(`Admin server running on port ${port}`);
   });
 
   return server;
