@@ -1,89 +1,48 @@
-import { describe, it, expect, vi } from "vitest";
-import { resolveBilibiliShortUrl } from "../helpers/bilibili.js";
+import { describe, expect, it, vi } from "vitest";
+import { resolveBilibiliShortUrl } from "../helpers/bilibili";
+
+const share = "https://b23.tv/BV1YGp163Epg";
+const redirect = (location: string) => new Response(null, { status: 302, headers: { location } });
 
 describe("resolveBilibiliShortUrl", () => {
-  it("returns non-short bilibili URLs unchanged", async () => {
+  it.each(["https://www.bilibili.com/ru/video/BV1YGp163Epg/?p=2", "https://www.youtube.com/watch?v=GlPgikR8PJ4"])("leaves non-short URL %s alone", async (url) => {
     const fetchMock = vi.fn();
-    const url = "https://www.bilibili.com/ru/video/BV1YGp163Epg";
-
-    await expect(resolveBilibiliShortUrl(url, fetchMock as any)).resolves.toBe(url);
+    await expect(resolveBilibiliShortUrl(url, fetchMock)).resolves.toBe(url);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("returns URLs from other hosts unchanged", async () => {
-    const fetchMock = vi.fn();
-    const url = "https://www.youtube.com/watch?v=GlPgikR8PJ4";
-
-    await expect(resolveBilibiliShortUrl(url, fetchMock as any)).resolves.toBe(url);
-    expect(fetchMock).not.toHaveBeenCalled();
+  it("follows a relative first-party hop and returns the video URL without fetching it", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(redirect("/next"))
+      .mockResolvedValueOnce(redirect("https://www.bilibili.com/zh-Hans/video/BV1YGp163Epg/?utm_source=share&p=2#fragment"));
+    await expect(resolveBilibiliShortUrl(share, fetchMock))
+      .resolves.toBe("https://www.bilibili.com/zh-Hans/video/BV1YGp163Epg/?p=2");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenNthCalledWith(1, share, expect.objectContaining({ redirect: "manual", signal: expect.any(AbortSignal) }));
+    expect(fetchMock).toHaveBeenNthCalledWith(2, "https://b23.tv/next", expect.objectContaining({ signal: fetchMock.mock.calls[0][1].signal }));
   });
 
-  it("resolves b23.tv short links from the final response URL", async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      url: "https://www.bilibili.com/video/BV1YGp163Epg/",
-    });
-
-    await expect(
-      resolveBilibiliShortUrl("https://b23.tv/BV1YGp163Epg", fetchMock as any)
-    ).resolves.toBe("https://www.bilibili.com/video/BV1YGp163Epg/");
-    expect(fetchMock).toHaveBeenCalledWith("https://b23.tv/BV1YGp163Epg", {
-      redirect: "follow",
-      headers: {
-        "user-agent": expect.stringContaining("Mozilla/5.0"),
-      },
-    });
+  it.each([
+    "https://example.com/video/BV1YGp163Epg/",
+    "https://www.bilibili.com.example.com/video/BV1YGp163Epg/",
+    "http://www.bilibili.com/video/BV1YGp163Epg/",
+    "https://www.bilibili.com:8443/video/BV1YGp163Epg/",
+    "https://user@www.bilibili.com/video/BV1YGp163Epg/",
+  ])("rejects %s without sending a second request", async (target) => {
+    const fetchMock = vi.fn().mockResolvedValue(redirect(target));
+    await expect(resolveBilibiliShortUrl(share, fetchMock)).resolves.toBe(share);
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 
-  it("keeps a localized redirect target as-is", async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      url: "https://www.bilibili.com/ru/video/BV1YGp163Epg/",
-    });
-
-    await expect(
-      resolveBilibiliShortUrl("https://b23.tv/BV1YGp163Epg", fetchMock as any)
-    ).resolves.toBe("https://www.bilibili.com/ru/video/BV1YGp163Epg/");
+  it("bounds redirect chains", async () => {
+    let next = 0;
+    const fetchMock = vi.fn(async () => redirect(`/hop${++next}`));
+    await expect(resolveBilibiliShortUrl(share, fetchMock)).resolves.toBe(share);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
-  it("drops share tracking params but keeps the part selector", async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      url: "https://www.bilibili.com/video/BV1xx411c7mD/?p=2&share_source=qq_web&vd_source=abc#anchor",
-    });
-
-    await expect(
-      resolveBilibiliShortUrl("https://b23.tv/AbCdEf", fetchMock as any)
-    ).resolves.toBe("https://www.bilibili.com/video/BV1xx411c7mD/?p=2");
-  });
-
-  it("drops share tracking params when there is no part selector", async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      url: "https://www.bilibili.com/video/BV1xx411c7mD/?share_from=u&share_medium=android&share_plat=android",
-    });
-
-    await expect(
-      resolveBilibiliShortUrl("https://b23.tv/AbCdEf", fetchMock as any)
-    ).resolves.toBe("https://www.bilibili.com/video/BV1xx411c7mD/");
-  });
-
-  it("falls back to the original URL when the redirect leaves bilibili", async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      url: "https://m.bilibili.com/index.html",
-    });
-    const url = "https://b23.tv/AbCdEf";
-
-    await expect(resolveBilibiliShortUrl(url, fetchMock as any)).resolves.toBe(url);
-  });
-
-  it("falls back to the original URL when fetch has no final URL", async () => {
-    const fetchMock = vi.fn().mockResolvedValue({ url: "" });
-    const url = "https://b23.tv/AbCdEf";
-
-    await expect(resolveBilibiliShortUrl(url, fetchMock as any)).resolves.toBe(url);
-  });
-
-  it("falls back to the original URL when the request fails", async () => {
-    const fetchMock = vi.fn().mockRejectedValue(new Error("network down"));
-    const url = "https://b23.tv/AbCdEf";
-
-    await expect(resolveBilibiliShortUrl(url, fetchMock as any)).resolves.toBe(url);
+  it("falls back when the deadline aborts the request", async () => {
+    const fetchMock = vi.fn().mockRejectedValue(new DOMException("timeout", "TimeoutError"));
+    await expect(resolveBilibiliShortUrl(share, fetchMock)).resolves.toBe(share);
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 });

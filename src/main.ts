@@ -7,20 +7,26 @@ import fs from "fs";
 import path from "path";
 import { spawn } from "child_process";
 
+import { logger } from "./helpers/logger";
 import { patterns } from "./patterns";
 import { truncateWithEllipsis } from "./helpers/text";
 import { getGalleryDlCliOptionsFromEnv } from "./helpers/gallerydl";
 import { getYtDlpCliOptionsFromEnv } from "./helpers/ytdlp-options";
 import { getRedditDirectMediaUrls, resolveRedditShareUrl } from "./helpers/reddit";
-import { resolveBilibiliShortUrl } from "./helpers/bilibili";
-import { explainDownloadFailure } from "./helpers/downloader-errors";
+import { isBilibiliShortUrl, isBilibiliVideoUrl, resolveBilibiliShortUrl } from "./helpers/bilibili";
+import { explainDownloadFailure, isDefinitiveRedditBlock } from "./helpers/downloader-errors";
 import { reactSadOnFailure } from "./helpers/reactions";
-import { getFxTwitterFallback } from "./helpers/fxtwitter";
+import { getFxTwitterFallback, isFxTwitterUrl } from "./helpers/fxtwitter";
+import { getXOEmbedText } from "./helpers/x-oembed";
+import { DownloadTrace } from "./helpers/download-attribution";
+import { isTelegramServerError, withTelegramRetry } from "./helpers/telegram-retry";
+import { getVxRedditFallback, downloadVxRedditMedia, isVxRedditSupported } from "./helpers/vxreddit";
 import { VideoMetadata } from "./types";
 import {
   initCache,
   getCachedMedia,
   setCachedMedia,
+  updateCachedCaption,
   CachedFile,
   CachedEntry,
 } from "./cache";
@@ -61,7 +67,7 @@ const IMAGE_EXTENSIONS = new Set([
 const VAAPI_DEVICE = process.env.VAAPI_DEVICE || "/dev/dri/renderD128";
 
 if (!TOKEN) {
-  console.error(
+  logger.error(
     "Telegram bot token is not provided. Please set TELEGRAM_BOT_TOKEN in your environment variables."
   );
   process.exit(1);
@@ -172,7 +178,7 @@ const cleanupTempDir = (dirPath: string) => {
       fs.rmSync(dirPath, { recursive: true, force: true });
     }
   } catch (err) {
-    console.error(`Error cleaning up temp dir ${dirPath}: ${err}`);
+    logger.error(`Error cleaning up temp dir ${dirPath}: ${err}`);
   }
 };
 
@@ -222,7 +228,7 @@ const convertGifToVideo = async (gifPath: string): Promise<string> => {
       ];
     }
     
-    console.log(`Converting GIF to MP4 (${useVaapi ? "VAAPI" : "software"}): ${gifPath}`);
+    logger.verbose(`Converting GIF to MP4 (${useVaapi ? "VAAPI" : "software"}): ${gifPath}`);
     
     const ffmpeg = spawn("ffmpeg", ffmpegArgs);
     let stderr = "";
@@ -233,10 +239,10 @@ const convertGifToVideo = async (gifPath: string): Promise<string> => {
     
     ffmpeg.on("close", (code) => {
       if (code === 0 && fs.existsSync(outputPath)) {
-        console.log(`GIF converted successfully: ${outputPath}`);
+        logger.verbose(`GIF converted successfully: ${outputPath}`);
         resolve(outputPath);
       } else {
-        console.error(`ffmpeg failed with code ${code}: ${stderr}`);
+        logger.verbose(`ffmpeg failed with code ${code}: ${stderr}`);
         reject(new Error(`GIF conversion failed: ${stderr.slice(-200)}`));
       }
     });
@@ -269,7 +275,8 @@ const processMediaFiles = async (files: MediaFile[]): Promise<MediaFile[]> => {
           size: stats.size,
         };
       } catch (err) {
-        console.error(`Failed to convert GIF, using original: ${err}`);
+        logger.warn("GIF conversion failed; using original file.");
+        logger.verbose(`Failed to convert GIF, using original: ${err}`);
         // Fall back to original file (will be sent as static image)
       }
     }
@@ -387,7 +394,7 @@ const filterByTelegramLimits = (
     if (file.size > maxSize) {
       const sizeMB = (file.size / (1024 * 1024)).toFixed(1);
       const limitMB = (maxSize / (1024 * 1024)).toFixed(0);
-      console.log(
+      logger.verbose(
         formatLog(
           ctx,
           `Skipping ${file.path}: ${sizeMB}MB exceeds Telegram ${file.type} limit of ${limitMB}MB`
@@ -436,7 +443,7 @@ const downloadWithGalleryDl = async (
   tempDir: string
 ): Promise<DownloadResult> => {
   return new Promise((resolve, reject) => {
-    console.log(formatLog(ctx, `Attempting gallery-dl for URL: ${url}`));
+    logger.verbose(formatLog(ctx, `Attempting gallery-dl for URL: ${url}`));
 
     // Track files with their metadata
     interface FileWithMeta {
@@ -468,13 +475,13 @@ const downloadWithGalleryDl = async (
     );
 
     const timeout = setTimeout(() => {
-      console.error(formatLog(ctx, `gallery-dl timed out for URL: ${url}`));
+      logger.verbose(formatLog(ctx, `gallery-dl timed out for URL: ${url}`));
       galleryDl.kill("SIGTERM");
       reject(new Error("Download timed out"));
     }, DOWNLOAD_TIMEOUT_MS);
 
     galleryDl.on("galleryDlEvent", (eventType, eventData) => {
-      console.log(formatLog(ctx), `gallery-dl ${eventType}:`, eventData);
+      logger.verbose(formatLog(ctx), `gallery-dl ${eventType}:`, eventData);
 
       if (eventType === "filename") {
         const filePath = eventData.trim();
@@ -499,12 +506,12 @@ const downloadWithGalleryDl = async (
 
     galleryDl.on("error", (error) => {
       clearTimeout(timeout);
-      console.error(formatLog(ctx, `gallery-dl error: ${error}`));
+      logger.verbose(formatLog(ctx, `gallery-dl error: ${error}`));
       hadError = true;
 
       // If we got some files before the error, return partial success
       if (filesWithMeta.length > 0) {
-        console.log(
+        logger.verbose(
           formatLog(
             ctx,
             `gallery-dl partial success: ${filesWithMeta.length} files before error`
@@ -563,7 +570,7 @@ const downloadWithGalleryDl = async (
       const firstMeta = sortedFiles[0]?.metadata;
       const caption = firstMeta ? extractCaption(firstMeta) : undefined;
 
-      console.log(
+      logger.verbose(
         formatLog(ctx, `gallery-dl completed: ${mediaFiles.length} files${isPartial ? ' (partial)' : ''}`)
       );
       resolve({
@@ -596,7 +603,7 @@ const downloadVideo = async (
   let metadata: VideoMetadata = {};
 
   return new Promise((resolve, reject) => {
-    console.log(formatLog(ctx, `Downloading video from URL: ${url}`));
+    logger.verbose(formatLog(ctx, `Downloading video from URL: ${url}`));
 
     const download = execYtDlp([
       ...getYtDlpCliOptionsFromEnv(process.env, url),
@@ -614,13 +621,13 @@ const downloadVideo = async (
     ]);
 
     const timeout = setTimeout(() => {
-      console.error(formatLog(ctx, `Download timed out for URL: ${url}`));
+      logger.verbose(formatLog(ctx, `Download timed out for URL: ${url}`));
       download.kill("SIGTERM");
       reject(new Error("Download timed out"));
     }, DOWNLOAD_TIMEOUT_MS);
 
     download.on("ytDlpEvent", (eventType, eventData) => {
-      console.log(formatLog(ctx), eventType, eventData);
+      logger.verbose(formatLog(ctx), eventType, eventData);
 
       if (eventType === "filename") {
         actualOutputPath = eventData.trim();
@@ -628,14 +635,14 @@ const downloadVideo = async (
         try {
           metadata = JSON.parse(eventData);
         } catch (err) {
-          console.error(formatLog(ctx, `Failed to parse metadata: ${err}`));
+          logger.verbose(formatLog(ctx, `Failed to parse metadata: ${err}`));
         }
       }
     });
 
     download.on("error", (error) => {
       clearTimeout(timeout);
-      console.error(formatLog(ctx, `Download error: ${error}`));
+      logger.verbose(formatLog(ctx, `Download error: ${error}`));
       // No need to clean up individual files - tempDir cleanup handles it
       reject(error);
     });
@@ -646,7 +653,7 @@ const downloadVideo = async (
         reject(new Error("Failed to get output path from yt-dlp"));
         return;
       }
-      console.log(formatLog(ctx, "Download completed"));
+      logger.verbose(formatLog(ctx, "Download completed"));
       resolve({ path: actualOutputPath, metadata });
     });
   });
@@ -752,6 +759,14 @@ const extractFileIdFromMessage = (
  * Send cached media using Telegram file_ids
  * Returns true if successful, false if cache should be invalidated
  */
+const retryTelegramSend = <T>(method: string, send: () => Promise<T>): Promise<T> =>
+  withTelegramRetry(send, {
+    onRetry: (code, retry, delayMs) => {
+      // Log metadata only: Telegram error objects can contain tokens and upload payloads.
+      logger.warn(`${method}: Telegram ${code}; retry ${retry}/3 in ${delayMs}ms`);
+    },
+  });
+
 const sendCachedMedia = async (
   ctx: Context,
   cached: CachedEntry,
@@ -765,21 +780,21 @@ const sendCachedMedia = async (
     if (files.length === 1) {
       const file = files[0];
       if (file.file_type === "photo") {
-        await ctx.replyWithPhoto(file.telegram_file_id, {
+        await retryTelegramSend("sendPhoto (cached)", () => ctx.replyWithPhoto(file.telegram_file_id, {
           caption,
           reply_to_message_id: replyToMessageId,
-        } as any);
+        } as any));
       } else if (file.file_type === "animation") {
-        await ctx.replyWithAnimation(file.telegram_file_id, {
+        await retryTelegramSend("sendAnimation (cached)", () => ctx.replyWithAnimation(file.telegram_file_id, {
           caption,
           reply_to_message_id: replyToMessageId,
-        } as any);
+        } as any));
       } else {
-        await ctx.replyWithVideo(file.telegram_file_id, {
+        await retryTelegramSend("sendVideo (cached)", () => ctx.replyWithVideo(file.telegram_file_id, {
           caption,
           reply_to_message_id: replyToMessageId,
           supports_streaming: true,
-        } as any);
+        } as any));
       }
       return true;
     }
@@ -810,15 +825,17 @@ const sendCachedMedia = async (
         }
       });
 
-      await ctx.replyWithMediaGroup(mediaGroup, {
+      await retryTelegramSend("sendMediaGroup (cached)", () => ctx.replyWithMediaGroup(mediaGroup, {
         reply_to_message_id: replyToMessageId,
-      } as any);
+      } as any));
     }
 
     return true;
   } catch (error: any) {
+    // A server outage does not invalidate cached file IDs or justify a re-download.
+    if (isTelegramServerError(error)) throw error;
     // File_id might be invalid (expired or from different bot)
-    console.error(`Cache send failed: ${error.message}`);
+    logger.verbose(`Cache send failed: ${error.message}`);
     return false;
   }
 };
@@ -844,25 +861,25 @@ const sendMediaAlbum = async (
     let msg: TelegramMediaMessage;
 
     if (file.type === "photo") {
-      msg = await ctx.replyWithPhoto(
-        { source: fs.createReadStream(file.path), filename: path.basename(file.path) },
+      msg = await retryTelegramSend("sendPhoto", () => ctx.replyWithPhoto(
+        { source: file.path, filename: path.basename(file.path) },
         {
           caption,
           reply_to_message_id: replyToMessageId,
         } as any
-      );
+      ));
     } else {
-      msg = await ctx.replyWithVideo(
-        { source: fs.createReadStream(file.path), filename: path.basename(file.path) },
+      msg = await retryTelegramSend("sendVideo", () => ctx.replyWithVideo(
+        { source: file.path, filename: path.basename(file.path) },
         {
           caption,
           reply_to_message_id: replyToMessageId,
           supports_streaming: true,
           width: file.width,
           height: file.height,
-          ...(file.thumbnailPath && { thumbnail: { source: fs.createReadStream(file.thumbnailPath), filename: path.basename(file.thumbnailPath) } }),
+          ...(file.thumbnailPath && { thumbnail: { source: file.thumbnailPath, filename: path.basename(file.thumbnailPath) } }),
         } as any
-      );
+      ));
     }
 
     const extracted = extractFileIdFromMessage(msg, 0);
@@ -878,32 +895,34 @@ const sendMediaAlbum = async (
     const chunk = chunks[i];
     const isFirstAlbum = i === 0;
 
-    const mediaGroup = chunk.map((file, index) => {
-      const itemCaption = isFirstAlbum && index === 0 ? caption : undefined;
+    const messages = (await retryTelegramSend("sendMediaGroup", () => {
+      // File paths let Telegraf open fresh streams for every attempt, including thumbnails.
+      const mediaGroup = chunk.map((file, index) => {
+        const itemCaption = isFirstAlbum && index === 0 ? caption : undefined;
 
-      if (file.type === "photo") {
-        return {
-          type: "photo" as const,
-          media: { source: fs.createReadStream(file.path), filename: path.basename(file.path) },
-          caption: itemCaption,
-        };
-      } else {
-        return {
-          type: "video" as const,
-          media: { source: fs.createReadStream(file.path), filename: path.basename(file.path) },
-          caption: itemCaption,
-          supports_streaming: true,
-          width: file.width,
-          height: file.height,
-          ...(file.thumbnailPath && { thumbnail: { source: fs.createReadStream(file.thumbnailPath), filename: path.basename(file.thumbnailPath) } }),
-        };
-      }
-    });
+        if (file.type === "photo") {
+          return {
+            type: "photo" as const,
+            media: { source: file.path, filename: path.basename(file.path) },
+            caption: itemCaption,
+          };
+        } else {
+          return {
+            type: "video" as const,
+            media: { source: file.path, filename: path.basename(file.path) },
+            caption: itemCaption,
+            supports_streaming: true,
+            width: file.width,
+            height: file.height,
+            ...(file.thumbnailPath && { thumbnail: { source: file.thumbnailPath, filename: path.basename(file.thumbnailPath) } }),
+          };
+        }
+      });
 
-    // replyWithMediaGroup returns an array of messages
-    const messages = (await ctx.replyWithMediaGroup(mediaGroup, {
-      reply_to_message_id: replyToMessageId,
-    } as any)) as TelegramMediaMessage[];
+      return ctx.replyWithMediaGroup(mediaGroup, {
+        reply_to_message_id: replyToMessageId,
+      } as any);
+    })) as TelegramMediaMessage[];
 
     // Extract file_ids from each message
     for (const msg of messages) {
@@ -941,16 +960,20 @@ const processUrl = async (
   ctx: Context,
   url: string,
   pattern: (typeof patterns)[0],
-  tempDir: string
+  tempDir: string,
+  trace = new DownloadTrace()
 ): Promise<DownloadResult> => {
-  const resolvedUrl = await resolveBilibiliShortUrl(await resolveRedditShareUrl(url));
-  if (resolvedUrl !== url) {
-    console.log(formatLog(ctx, `Resolved share URL: ${url} -> ${resolvedUrl}`));
+  const normalizedUrl = await resolveBilibiliShortUrl(await resolveRedditShareUrl(url));
+  if (isBilibiliShortUrl(normalizedUrl)) {
+    throw new Error("Could not resolve this Bilibili short link. Try the full Bilibili video URL.");
+  }
+  if (normalizedUrl !== url) {
+    logger.verbose(formatLog(ctx, `Resolved share URL: ${url} -> ${normalizedUrl}`));
   }
 
-  const directRedditMediaUrls = await getRedditDirectMediaUrls(resolvedUrl);
+  const directRedditMediaUrls = await getRedditDirectMediaUrls(normalizedUrl);
   if (directRedditMediaUrls.length > 0) {
-    console.log(
+    logger.verbose(
       formatLog(
         ctx,
         `Resolved Reddit direct media URL${directRedditMediaUrls.length > 1 ? "s" : ""}: ${directRedditMediaUrls.join(", ")}`
@@ -958,45 +981,66 @@ const processUrl = async (
     );
 
     try {
-      const directResult = await downloadDirectMediaUrls(ctx, directRedditMediaUrls, tempDir);
+      const directResult = await trace.run("reddit-direct", () => downloadDirectMediaUrls(ctx, directRedditMediaUrls, tempDir), result => Boolean(result?.files.length));
       if (directResult) {
         return directResult;
       }
     } catch (error: any) {
-      console.log(
-        formatLog(ctx, `Direct Reddit media download failed for ${resolvedUrl}: ${error.message}`)
+      logger.verbose(
+        formatLog(ctx, `Direct Reddit media download failed for ${normalizedUrl}: ${error.message}`)
       );
     }
   }
 
-  let galleryDlError: Error | undefined;
-
-  // Check if this is a bilibili URL - skip gallery-dl since it doesn't support bilibili
-  const isBilibiliUrl = /(?:^|\.)(?:bilibili\.com|b23\.tv)\//i.test(resolvedUrl);
-
-  if (isBilibiliUrl) {
-    console.log(formatLog(ctx, `Skipping gallery-dl for bilibili URL (not supported)`));
-  } else {
-    // Try gallery-dl first
+  // At most one provider attempt per URL, whether tried early or after yt-dlp.
+  let vxRedditAttempted = false;
+  const tryVxReddit = async (): Promise<DownloadResult | undefined> => {
+    if (vxRedditAttempted || process.env.VXREDDIT_FALLBACK_ENABLED === "false" || !isVxRedditSupported(normalizedUrl)) return undefined;
+    vxRedditAttempted = true;
     try {
-      const result = await downloadWithGalleryDl(ctx, resolvedUrl, tempDir);
+      return await trace.run("vxreddit", async () => {
+        const fallback = await getVxRedditFallback(normalizedUrl);
+        if (!fallback) return undefined;
+        const files = await downloadVxRedditMedia(fallback.media, tempDir);
+        return files.length ? { files, metadata: {} as VideoMetadata, caption: fallback.caption } : undefined;
+      }, result => Boolean(result?.files.length));
+    } catch (vxRedditError: any) {
+      logger.verbose(formatLog(ctx, `vxReddit fallback failed: ${vxRedditError.message || vxRedditError}`));
+      return undefined;
+    }
+  };
+
+  let galleryDlError: Error | undefined;
+  const bilibiliVideo = isBilibiliVideoUrl(normalizedUrl);
+
+  // Bilibili videos use yt-dlp's extractor and format selection directly.
+  if (!bilibiliVideo) {
+    try {
+      const result = await trace.run("gallery-dl", () => downloadWithGalleryDl(ctx, normalizedUrl, tempDir), result => result.files.length > 0);
       if (result.files.length > 0) {
         return result;
       }
     } catch (error: any) {
       galleryDlError = error instanceof Error ? error : new Error(String(error));
-      console.log(
-        formatLog(ctx, `gallery-dl failed for ${resolvedUrl}: ${galleryDlError.message}`)
+      logger.verbose(
+        formatLog(ctx, `gallery-dl failed for ${normalizedUrl}: ${galleryDlError.message}`)
       );
-      // Continue to yt-dlp fallback
+      if (isDefinitiveRedditBlock(normalizedUrl, galleryDlError.message)) {
+        logger.verbose(formatLog(ctx, "Reddit access denied; trying vxReddit before another native extractor"));
+        const rescued = await tryVxReddit();
+        if (rescued) return rescued;
+      }
     }
   }
 
-  // Fall back to yt-dlp
-  console.log(formatLog(ctx, `Falling back to yt-dlp for ${resolvedUrl}`));
+  logger.verbose(formatLog(ctx, `${bilibiliVideo ? "Using" : "Falling back to"} yt-dlp for ${normalizedUrl}`));
 
   try {
-    const { path: videoPath, metadata } = await processVideo(ctx, resolvedUrl, pattern, tempDir);
+    const { path: videoPath, metadata } = await trace.run("yt-dlp", async () => {
+      const result = await processVideo(ctx, normalizedUrl, pattern, tempDir);
+      fs.statSync(result.path);
+      return result;
+    }, result => Boolean(result.path));
 
     const stats = fs.statSync(videoPath);
     return {
@@ -1014,43 +1058,50 @@ const processUrl = async (
     };
   } catch (error: any) {
     const ytDlpError = error instanceof Error ? error : new Error(String(error));
-    const preferredError = explainDownloadFailure(resolvedUrl, ytDlpError.message);
+    const preferredError = explainDownloadFailure(normalizedUrl, ytDlpError.message);
 
-    if (process.env.FXTWITTER_FALLBACK_ENABLED !== "false") {
+    const vxRedditRescue = await tryVxReddit();
+    if (vxRedditRescue) return vxRedditRescue;
+
+    if (process.env.FXTWITTER_FALLBACK_ENABLED !== "false" && isFxTwitterUrl(normalizedUrl)) {
       try {
-        const fxTwitter = await getFxTwitterFallback(resolvedUrl, {
-          apiBaseUrl: process.env.FXTWITTER_API_BASE_URL,
-          signal: AbortSignal.timeout(15_000),
-        });
+        const rescued = await trace.run("fxtwitter", async () => {
+          const fxTwitter = await getFxTwitterFallback(normalizedUrl, {
+            apiBaseUrl: process.env.FXTWITTER_API_BASE_URL,
+            signal: AbortSignal.timeout(15_000),
+          });
 
-        if (fxTwitter) {
-          console.log(
-            formatLog(
+          if (fxTwitter) {
+            logger.verbose(
+              formatLog(
+                ctx,
+                `FxTwitter resolved ${fxTwitter.mediaUrls.length} direct media URL${fxTwitter.mediaUrls.length === 1 ? "" : "s"}`
+              )
+            );
+            const directResult = await downloadDirectMediaUrls(
               ctx,
-              `FxTwitter resolved ${fxTwitter.mediaUrls.length} direct media URL${fxTwitter.mediaUrls.length === 1 ? "" : "s"}`
-            )
-          );
-          const directResult = await downloadDirectMediaUrls(
-            ctx,
-            fxTwitter.mediaUrls,
-            tempDir
-          );
-          if (directResult) {
-            return { ...directResult, caption: fxTwitter.caption };
+              fxTwitter.mediaUrls,
+              tempDir
+            );
+            if (directResult) {
+              return { ...directResult, caption: fxTwitter.caption };
+            }
           }
-        }
+          return undefined;
+        }, result => Boolean(result?.files.length));
+        if (rescued) return rescued;
       } catch (fxTwitterError: any) {
-        console.log(
+        logger.verbose(
           formatLog(
             ctx,
-            `FxTwitter fallback failed for ${resolvedUrl}: ${fxTwitterError.message || fxTwitterError}`
+            `FxTwitter fallback failed for ${normalizedUrl}: ${fxTwitterError.message || fxTwitterError}`
           )
         );
       }
     }
 
     if (galleryDlError) {
-      const galleryHint = explainDownloadFailure(resolvedUrl, galleryDlError.message);
+      const galleryHint = explainDownloadFailure(normalizedUrl, galleryDlError.message);
       if (galleryHint !== preferredError) {
         throw new Error(`${preferredError}\nFallback details: ${galleryHint}`);
       }
@@ -1064,41 +1115,38 @@ const processUrl = async (
  * Build caption for a download result
  * Handles gallery-dl captions, yt-dlp metadata, and partial success notes
  */
-const buildCaption = (
+const buildCaption = async (
   result: DownloadResult,
   pattern: (typeof patterns)[0],
   url: string
-): string | undefined => {
-  let caption: string | undefined;
+): Promise<string> => {
+  const text = result.caption?.trim();
+  const caption = text && text !== url
+    ? appendCaptionLink(text, url)
+    : (await enrichLinkCaption(formatMetadata(result.metadata, pattern, url), url) ?? url);
+  return result.partialSuccess ? `${caption}${PARTIAL_CAPTION_SUFFIX}` : caption;
+};
 
-  // Prefer gallery-dl caption if available
-  if (result.caption) {
-    // Append URL to gallery-dl caption for reference when forwarded
-    // Reserve space for URL + newlines, truncate caption text first
-    const urlSuffix = `\n\n${url}`;
-    const maxCaptionLength = 250 - urlSuffix.length;
-    const truncatedCaption = truncateWithEllipsis(result.caption, {
-      maxLength: maxCaptionLength,
-      ellipsis: " ...",
-      preserveWords: true,
-    });
-    caption = truncatedCaption ? `${truncatedCaption}${urlSuffix}` : url;
-  } else {
-    // Fall back to yt-dlp style metadata formatting (already includes URL)
-    caption = formatMetadata(result.metadata, pattern, url);
-  }
+const PARTIAL_CAPTION_SUFFIX = "\n\n(some content could not be downloaded)";
 
-  // If still no caption, at least include the URL for reference
-  if (!caption) {
-    caption = url;
-  }
+const appendCaptionLink = (text: string, url: string): string => {
+  const suffix = `\n\n${url}`;
+  const truncated = truncateWithEllipsis(text, {
+    maxLength: 250 - suffix.length,
+    ellipsis: " ...",
+    preserveWords: true,
+  });
+  return truncated ? `${truncated}${suffix}` : url;
+};
 
-  // Append partial success note if applicable
-  if (result.partialSuccess) {
-    caption = `${caption}\n\n(some content could not be downloaded)`;
-  }
-
-  return caption;
+const enrichLinkCaption = async (caption: string | undefined, url: string): Promise<string | undefined> => {
+  const current = caption?.trim();
+  const partial = current === url + PARTIAL_CAPTION_SUFFIX;
+  if (current && current !== url && !partial) return caption;
+  const text = await getXOEmbedText(url);
+  if (!text) return caption;
+  const enriched = appendCaptionLink(text, url);
+  return partial ? enriched + PARTIAL_CAPTION_SUFFIX : enriched;
 };
 
 bot.on(message("text"), async (ctx) => {
@@ -1112,6 +1160,7 @@ bot.on(message("text"), async (ctx) => {
   trackChatActivity(ctx);
 
   const tempDir = createTempDir();
+  const traces = matches.map(() => new DownloadTrace());
 
   // Keep sending typing indicator while processing (expires after 5s)
   const chatActionInterval = setInterval(() => {
@@ -1122,21 +1171,29 @@ bot.on(message("text"), async (ctx) => {
   try {
     if (matches.length === 1) {
       const { url, pattern } = matches[0];
-      console.log(formatLog(ctx, `Processing URL: ${url}`));
+      logger.verbose(formatLog(ctx, `Processing URL: ${url}`));
 
       // Check cache first
       const cached = getCachedMedia(url);
       if (cached && cached.files.length > 0) {
-        console.log(formatLog(ctx, `Cache hit for ${url}`));
-        const sent = await sendCachedMedia(ctx, cached, ctx.message.message_id);
+        logger.verbose(formatLog(ctx, `Cache hit for ${url}`));
+        const caption = await enrichLinkCaption(cached.caption, url);
+        const sent = await sendCachedMedia(ctx, { ...cached, caption }, ctx.message.message_id);
         if (sent) {
+          if (caption && caption !== url && caption !== cached.caption) {
+            try {
+              updateCachedCaption(url, cached.caption, caption);
+            } catch (error: any) {
+              logger.verbose(formatLog(ctx, `Cache caption update failed: ${error.message}`));
+            }
+          }
           return; // Cache hit successful
         }
         // Cache send failed, fall through to re-download
-        console.log(formatLog(ctx, `Cache invalid for ${url}, re-downloading`));
+        logger.verbose(formatLog(ctx, `Cache invalid for ${url}, re-downloading`));
       }
 
-      const result = await processUrl(ctx, url, pattern, tempDir);
+      const result = await processUrl(ctx, url, pattern, tempDir, traces[0]);
 
       // Convert GIFs to MP4 for proper animation support
       const processedFiles = await processMediaFiles(result.files);
@@ -1145,13 +1202,18 @@ bot.on(message("text"), async (ctx) => {
       const validFiles = filterByTelegramLimits(processedFiles, ctx);
 
       if (validFiles.length === 0) {
+        try {
+          logEvent({ url, domain: extractDomain(url), chat_id: ctx.chat!.id,
+            chat_title: getChatTitle(ctx), user_id: ctx.from!.id, success: false, file_count: 0,
+            error_message: "All files exceed Telegram size limits", ...traces[0].attribution() });
+        } catch (e) { /* non-critical */ }
         if (isVerbose(ctx)) {
           await ctx.reply("All files exceed Telegram size limits.");
         }
         return;
       }
 
-      const caption = buildCaption(result, pattern, url);
+      const caption = await buildCaption(result, pattern, url);
       const extractedFiles = await sendMediaAlbum(ctx, validFiles, ctx.message.message_id, caption);
 
       // Cache the file_ids for future requests
@@ -1163,9 +1225,10 @@ bot.on(message("text"), async (ctx) => {
             caption,
             metadata: result.metadata,
           });
-          console.log(formatLog(ctx, `Cached ${extractedFiles.length} files for ${url}`));
+          logger.verbose(formatLog(ctx, `Cached ${extractedFiles.length} files for ${url}`));
         } catch (cacheError: any) {
-          console.error(formatLog(ctx, `Cache write failed: ${cacheError.message}`));
+          logger.warn("Failed to save media to cache.");
+          logger.verbose(formatLog(ctx, `Cache write failed: ${cacheError.message}`));
         }
       }
 
@@ -1179,18 +1242,19 @@ bot.on(message("text"), async (ctx) => {
           user_id: ctx.from!.id,
           success: true,
           file_count: validFiles.length,
+          ...traces[0].attribution(),
         });
       } catch (e) { /* non-critical */ }
     } else {
       // Multiple URLs
-      console.log(formatLog(ctx, `Processing ${matches.length} URLs`));
+      logger.verbose(formatLog(ctx, `Processing ${matches.length} URLs`));
 
       if (isVerbose(ctx)) {
         await ctx.reply(`Processing ${matches.length} URLs...`);
       }
 
       const results = await Promise.allSettled(
-        matches.map(({ url, pattern }) => processUrl(ctx, url, pattern, tempDir))
+        matches.map(({ url, pattern }, index) => processUrl(ctx, url, pattern, tempDir, traces[index]))
       );
 
       // Collect all successful files with their result info
@@ -1221,7 +1285,7 @@ bot.on(message("text"), async (ctx) => {
         if (item.file.size > maxSize) {
           const sizeMB = (item.file.size / (1024 * 1024)).toFixed(1);
           const limitMB = (maxSize / (1024 * 1024)).toFixed(0);
-          console.log(
+          logger.verbose(
             formatLog(
               ctx,
               `Skipping ${item.file.path}: ${sizeMB}MB exceeds Telegram ${item.file.type} limit of ${limitMB}MB`
@@ -1232,22 +1296,28 @@ bot.on(message("text"), async (ctx) => {
         return true;
       });
 
-      if (validItems.length > 0) {
-        // Group files into albums
-        const files = validItems.map((item) => item.file);
+      let deliveryError: Error | undefined;
+      try {
+        if (validItems.length > 0) {
+          // Group files into albums
+          const files = validItems.map((item) => item.file);
 
-        // Convert GIFs to MP4 for proper animation support
-        const processedFiles = await processMediaFiles(files);
+          // Convert GIFs to MP4 for proper animation support
+          const processedFiles = await processMediaFiles(files);
 
-        // Use first item for caption
-        const firstItem = validItems[0];
-        const caption = buildCaption(
-          firstItem.result,
-          firstItem.pattern,
-          firstItem.url
-        );
+          // Use first item for caption
+          const firstItem = validItems[0];
+          const caption = await buildCaption(
+            firstItem.result,
+            firstItem.pattern,
+            firstItem.url
+          );
 
-        await sendMediaAlbum(ctx, processedFiles, ctx.message.message_id, caption);
+          await sendMediaAlbum(ctx, processedFiles, ctx.message.message_id, caption);
+        }
+
+      } catch (error) {
+        deliveryError = error instanceof Error ? error : new Error(String(error));
       }
 
       // Log events for each URL result
@@ -1255,14 +1325,17 @@ bot.on(message("text"), async (ctx) => {
         try {
           const matchUrl = matches[index].url;
           if (promiseResult.status === "fulfilled") {
+            const acceptedCount = deliveryError ? 0 : validItems.filter(item => item.result === promiseResult.value).length;
             logEvent({
               url: matchUrl,
               domain: extractDomain(matchUrl),
               chat_id: ctx.chat!.id,
               chat_title: getChatTitle(ctx),
               user_id: ctx.from!.id,
-              success: true,
-              file_count: promiseResult.value.files.length,
+              success: acceptedCount > 0,
+              file_count: acceptedCount,
+              error_message: deliveryError?.message.substring(0, 500) ?? (acceptedCount > 0 ? undefined : "No files within Telegram size limits"),
+              ...traces[index].attribution(),
             });
           } else {
             logEvent({
@@ -1274,10 +1347,13 @@ bot.on(message("text"), async (ctx) => {
               success: false,
               file_count: 0,
               error_message: String(promiseResult.reason?.message || promiseResult.reason).substring(0, 500),
+              ...traces[index].attribution(),
             });
           }
         } catch (e) { /* non-critical */ }
       });
+
+      if (deliveryError) throw deliveryError;
 
       // Report failures
       const failedDownloads = results
@@ -1288,6 +1364,7 @@ bot.on(message("text"), async (ctx) => {
         );
 
       if (failedDownloads.length > 0) {
+        logger.error(`Failed to download ${failedDownloads.length} of ${matches.length} URLs.`);
         await reactSadOnFailure(ctx);
 
         if (isPrivateChat(ctx)) {
@@ -1308,7 +1385,8 @@ bot.on(message("text"), async (ctx) => {
       }
     }
   } catch (error: any) {
-    console.error(formatLog(ctx, `Error: ${error}`));
+    logger.error("Failed to process media request.");
+    logger.verbose(formatLog(ctx, `Error: ${error}`));
 
     // Log failed download for single-URL case
     if (matches.length === 1) {
@@ -1322,6 +1400,7 @@ bot.on(message("text"), async (ctx) => {
           success: false,
           file_count: 0,
           error_message: String(error.message || error).substring(0, 500),
+          ...traces[0].attribution(),
         });
       } catch (e) { /* non-critical */ }
     }
@@ -1358,7 +1437,7 @@ const initializeBot = async () => {
       evictEveryNWrites: CACHE_EVICT_WRITES,
     });
   } catch (err) {
-    console.error("Failed to initialize cache:", err);
+    logger.error("Failed to initialize cache:", err);
     // Continue without cache - it's not critical
   }
 
@@ -1366,18 +1445,18 @@ const initializeBot = async () => {
   try {
     initAnalytics(CACHE_DB_PATH);
   } catch (err) {
-    console.error("Failed to initialize analytics:", err);
+    logger.error("Failed to initialize analytics:", err);
   }
 
   // Start admin HTTP server
   try {
     startServer(TOKEN!, ADMIN_PORT);
   } catch (err) {
-    console.error("Failed to start admin server:", err);
+    logger.error("Failed to start admin server:", err);
   }
 
-  await bot.launch().catch((err) => {
-    console.error("Error starting bot:", err);
+  await bot.launch(() => logger.info("Connected to Telegram.")).catch((err) => {
+    logger.error("Error starting bot:", err);
     process.exit(1);
   });
 
@@ -1391,13 +1470,11 @@ const initializeBot = async () => {
           web_app: { url: ADMIN_URL },
         },
       });
-      console.log(`Mini App menu button set to ${ADMIN_URL}`);
+      logger.verbose(`Mini App menu button set to ${ADMIN_URL}`);
     } catch (err) {
-      console.error("Failed to set menu button:", err);
+      logger.error("Failed to set menu button:", err);
     }
   }
-
-  console.log("Bot is running!");
 };
 
 initializeBot();

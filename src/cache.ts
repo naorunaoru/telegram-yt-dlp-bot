@@ -1,3 +1,4 @@
+import { logger } from "./helpers/logger";
 import Database from "better-sqlite3";
 import fs from "fs";
 import path from "path";
@@ -91,7 +92,7 @@ export function initCache(config: CacheConfig): void {
     CREATE INDEX IF NOT EXISTS idx_cache_entries_last_used ON cache_entries(last_used_at);
   `);
 
-  console.log(`Cache initialized at ${dbPath}`);
+  logger.verbose(`Cache initialized at ${dbPath}`);
 }
 
 /**
@@ -166,10 +167,13 @@ export function getCachedMedia(url: string): CachedEntry | null {
   };
 }
 
-/**
- * Store cached media for a URL
- * Overwrites any existing entry for the same URL
- */
+/** Refresh the caption without rewriting file IDs or overwriting a concurrent update. */
+export function updateCachedCaption(url: string, previous: string | undefined, caption: string): void {
+  db?.prepare('UPDATE cache_entries SET caption = ? WHERE url = ? AND caption IS ?')
+    .run(caption, url, previous ?? null);
+}
+
+/** Store cached media for a URL, overwriting any existing entry for it. */
 export function setCachedMedia(params: SetCachedMediaParams): void {
   const database = getDb();
   const { url, files, caption, metadata } = params;
@@ -253,7 +257,7 @@ export function evictOldEntries(maxEntries: number): number {
     .run(toDelete);
 
   if (result.changes > 0) {
-    console.log(`Cache eviction: removed ${result.changes} old entries`);
+    logger.verbose(`Cache eviction: removed ${result.changes} old entries`);
   }
 
   return result.changes;

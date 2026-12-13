@@ -5,36 +5,48 @@ links. For X/Twitter posts that both native extractors cannot see, it makes one
 last metadata request to FxTwitter and downloads only returned `twimg.com`
 media URLs. Set `FXTWITTER_FALLBACK_ENABLED=false` to disable this fallback.
 
+For Reddit posts and share links, the bot normally tries both native extractors
+before vxreddit. If gallery-dl explicitly reports a Reddit network-security block
+or authentication requirement, vxreddit is tried immediately instead of waiting
+for another native attempt. If vxreddit fails, yt-dlp still gets its chance; the
+provider is never attempted twice for the same URL. Transient errors keep the
+normal downloader order and retry behavior. The fallback requests a legacy embed
+from `vxreddit.com` and downloads the returned images,
+galleries (up to 10 items), or playable video. Video/audio muxing uses vxreddit's
+proxy. Requests to the service and media hosts do not send account cookies.
+Only approved HTTPS Reddit media hosts and the verified vxreddit video renderer
+are accepted; redirects are revalidated and downloads respect Telegram size limits.
+Set `VXREDDIT_FALLBACK_ENABLED=false` to disable this fallback. Successful rescues
+appear as **vxReddit** in backend analytics and recent activity. Service failures
+remain best-effort; they do not guarantee access to private or removed posts.
+
 Video links from Bilibili (`bilibili.com/video/BV...`, `av...`, localized paths
-such as `bilibili.com/ru/video/BV...`, and `b23.tv`) are downloaded through
-yt-dlp as well. `b23.tv` short links are resolved to their `bilibili.com`
-target first, since no extractor matches that host.
+such as `bilibili.com/ru/video/BV...`, and `b23.tv`) use yt-dlp. Short links are
+resolved through first-party HTTPS redirects with a shared five-second deadline.
+If the redirect cannot be verified, use the full video URL.
 
 ## Bilibili extractor plugin
 
-`yt-dlp-plugins/` holds a yt-dlp extractor plugin. The Docker image copies it to
-`/etc/yt-dlp/plugins`, which yt-dlp loads automatically — no CLI flag needed.
-It covers two cases the built-in `BiliBiliIE` cannot:
+The Docker image installs a yt-dlp plugin for localized Bilibili paths. It also
+retries a canonical video through the English locale when the canonical page
+contains only a JavaScript redirect. Bilibili uses estimated file sizes for
+format selection and applies conservative download throttling to reduce CDN errors.
 
-- Localized video paths (`bilibili.com/ru/video/BV...`) do not match its
-  `_VALID_URL`, so they fall through to the generic extractor, which resolves
-  the page's `player.bilibili.com` iframe into a bogus `player` format and
-  fails.
-- The canonical `/video/BV...` path is answered with a JavaScript redirect
-  shell that carries no playback data for many non-CN clients, while any valid
-  locale-prefixed path is server-rendered. The plugin retries through a locale
-  path when it detects that shell.
+## Logging
 
-Delete the plugin once upstream yt-dlp accepts localized video paths.
+Set `LOG_LEVEL` in the bot's `.env` or container environment:
 
-Bilibili format selection filters on `filesize_approx`, not `filesize`: Bilibili
-only reports estimated sizes, and it serves video and audio separately with no
-combined format, so a bare `filesize` filter or a `/b` fallback selects nothing.
+- `info` (default): startup messages, downloader version changes, warnings and errors.
+- `warn`: warnings and errors only.
+- `error`: errors only.
+- `verbose`: full diagnostics, including per-URL processing, cache activity,
+  fallback attempts, raw downloader output and updater progress. These logs
+  can contain URLs, metadata and Telegram IDs; enable only when troubleshooting.
 
-Bilibili downloads are rate-limited (`--limit-rate 1M`, `--sleep-requests 0.5`)
-to avoid triggering the CDN's aggressive throttling, which returns HTTP 503
-after rapid requests. A 20 MB video takes ~20 seconds instead of potentially
-faster, but this reduces download failures.
+An unset or unrecognized value uses `info`. The level does not change Telegram
+replies (`VERBOSE_GROUPS`) or the admin dashboard's stored analytics. For Docker,
+recreate the container after changing its environment. Errors emitted directly
+by the runtime or container tools can still appear.
 
 ## Anonymous Instagram downloads
 
