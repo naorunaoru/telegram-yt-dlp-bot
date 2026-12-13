@@ -20,8 +20,17 @@ Set `VXREDDIT_FALLBACK_ENABLED=false` to disable this fallback. Successful rescu
 appear as **vxReddit** in backend analytics and recent activity. Service failures
 remain best-effort; they do not guarantee access to private or removed posts.
 
-Video links from Bilibili (`bilibili.com/video/BV...`, `av...`, and `b23.tv`)
-are downloaded through yt-dlp as well.
+Video links from Bilibili (`bilibili.com/video/BV...`, `av...`, localized paths
+such as `bilibili.com/ru/video/BV...`, and `b23.tv`) use yt-dlp. Short links are
+resolved through first-party HTTPS redirects with a shared five-second deadline.
+If the redirect cannot be verified, use the full video URL.
+
+## Bilibili extractor plugin
+
+The Docker image installs a yt-dlp plugin for localized Bilibili paths. It also
+retries a canonical video through the English locale when the canonical page
+contains only a JavaScript redirect. Bilibili uses estimated file sizes for
+format selection and applies conservative download throttling to reduce CDN errors.
 
 ## Logging
 

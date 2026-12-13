@@ -1,4 +1,5 @@
 import { createLogger } from "../helpers/logger";
+import { isBilibiliShortUrl, isBilibiliVideoUrl } from '../helpers/bilibili';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
@@ -15,6 +16,7 @@ function pipeline(overrides: Record<string, unknown> = {}) {
     isDefinitiveRedditBlock, isVxRedditSupported, getVxRedditFallback: vi.fn(async () => undefined), downloadVxRedditMedia: vi.fn(async () => []),
     DownloadTrace, getRedditComment, isRedditShareUrl, isFxTwitterUrl: (url: string) => url.includes('x.com/'),
     resolveRedditShareUrl: async (url: string) => url,
+    isBilibiliShortUrl, isBilibiliVideoUrl, resolveBilibiliShortUrl: async (url: string) => url,
     getRedditDirectMediaUrls: async () => [],
     downloadWithGalleryDl: vi.fn(async () => { throw new Error('gallery failed'); }),
     processVideo: vi.fn(async () => { throw new Error('yt failed'); }),
@@ -225,5 +227,27 @@ describe('real processUrl attribution wiring', () => {
     expect(trace.attribution()).toMatchObject({ source: 'fxtwitter', is_fallback: true, attempts: [
       { source: 'gallery-dl', outcome: 'failed' }, { source: 'yt-dlp', outcome: 'failed' }, { source: 'fxtwitter', outcome: 'success' },
     ] });
+  });
+});
+
+describe('Bilibili routing in processUrl', () => {
+  it('attributes a resolved Bilibili short link to yt-dlp without trying gallery-dl', async () => {
+    const target = 'https://www.bilibili.com/zh-Hans/video/BV1YGp163Epg/?p=2';
+    const { run, context } = pipeline({
+      resolveBilibiliShortUrl: vi.fn(async () => target),
+      processVideo: vi.fn(async () => ({ path: '/tmp/video.mp4', metadata: {} })),
+    });
+    const trace = new DownloadTrace();
+    await run({}, 'https://b23.tv/BV1YGp163Epg', {}, '/tmp', trace);
+    expect(context.downloadWithGalleryDl).not.toHaveBeenCalled();
+    expect(context.processVideo).toHaveBeenCalledWith({}, target, {}, '/tmp');
+    expect(trace.attribution()).toMatchObject({ source: 'yt-dlp', is_fallback: false });
+  });
+
+  it('does not pass an unresolved short redirect to a generic downloader', async () => {
+    const { run, context } = pipeline();
+    await expect(run({}, 'https://b23.tv/BV1YGp163Epg', {}, '/tmp', new DownloadTrace())).rejects.toThrow('full Bilibili video URL');
+    expect(context.downloadWithGalleryDl).not.toHaveBeenCalled();
+    expect(context.processVideo).not.toHaveBeenCalled();
   });
 });

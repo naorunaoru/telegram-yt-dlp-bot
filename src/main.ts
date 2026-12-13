@@ -6,6 +6,7 @@ import { message } from "telegraf/filters";
 import fs from "fs";
 import path from "path";
 import { spawn } from "child_process";
+import { isBilibiliShortUrl, isBilibiliVideoUrl, resolveBilibiliShortUrl } from "./helpers/bilibili";
 
 import { logger } from "./helpers/logger";
 import { patterns } from "./patterns";
@@ -1034,33 +1035,38 @@ const processUrl = async (
   }
 
   let galleryDlError: Error | undefined;
+  const bilibiliShort = isBilibiliShortUrl(normalizedUrl);
+  const bilibiliVideo = isBilibiliVideoUrl(normalizedUrl);
 
-  // Try gallery-dl first
-  try {
-    const result = await trace.run("gallery-dl", () => downloadWithGalleryDl(ctx, normalizedUrl, tempDir), result => result.files.length > 0);
-    if (result.files.length > 0) {
-      return result;
+  // Bilibili videos use yt-dlp's extractor and format selection directly.
+  if (!bilibiliShort && !bilibiliVideo) {
+    try {
+      const result = await trace.run("gallery-dl", () => downloadWithGalleryDl(ctx, normalizedUrl, tempDir), result => result.files.length > 0);
+      if (result.files.length > 0) {
+        return result;
+      }
+    } catch (error: any) {
+      galleryDlError = error instanceof Error ? error : new Error(String(error));
+      logger.verbose(
+        formatLog(ctx, `gallery-dl failed for ${normalizedUrl}: ${galleryDlError.message}`)
+      );
+      if (isDefinitiveRedditBlock(normalizedUrl, galleryDlError.message)) {
+        logger.verbose(formatLog(ctx, "Reddit access denied; trying vxReddit before another native extractor"));
+        const rescued = await tryVxReddit();
+        if (rescued) return rescued;
+      }
     }
-  } catch (error: any) {
-    galleryDlError = error instanceof Error ? error : new Error(String(error));
-    logger.verbose(
-      formatLog(ctx, `gallery-dl failed for ${normalizedUrl}: ${galleryDlError.message}`)
-    );
-    if (isDefinitiveRedditBlock(normalizedUrl, galleryDlError.message)) {
-      logger.verbose(formatLog(ctx, "Reddit access denied; trying vxReddit before another native extractor"));
-      const rescued = await tryVxReddit();
-      if (rescued) return rescued;
-    }
-    // Transient failures retain the normal order. If early vxReddit failed,
-    // yt-dlp still gets a chance rather than turning a provider outage fatal.
   }
 
-  // Fall back to yt-dlp
-  logger.verbose(formatLog(ctx, `Falling back to yt-dlp for ${normalizedUrl}`));
+  const downloadUrl = bilibiliShort ? await resolveBilibiliShortUrl(normalizedUrl) : normalizedUrl;
+  if (bilibiliShort && !isBilibiliVideoUrl(downloadUrl)) {
+    throw new Error("Could not resolve this Bilibili short link. Try the full Bilibili video URL.");
+  }
+  logger.verbose(formatLog(ctx, `${bilibiliShort || bilibiliVideo ? "Using" : "Falling back to"} yt-dlp for ${downloadUrl}`));
 
   try {
     const { path: videoPath, metadata } = await trace.run("yt-dlp", async () => {
-      const result = await processVideo(ctx, normalizedUrl, pattern, tempDir);
+      const result = await processVideo(ctx, downloadUrl, pattern, tempDir);
       fs.statSync(result.path);
       return result;
     }, result => Boolean(result.path));
