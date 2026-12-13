@@ -3,6 +3,7 @@ import {
   getRedditDirectMediaUrls,
   getRedditFetchHeadersFromEnv,
   resolveRedditShareUrl,
+  redditMediaCacheKey,
 } from "../helpers/reddit.js";
 
 describe("resolveRedditShareUrl", () => {
@@ -14,35 +15,46 @@ describe("resolveRedditShareUrl", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("resolves reddit share URLs from final response URL", async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      url: "https://www.reddit.com/r/funny/comments/abc123/some_title/?share_id=123&utm_source=share&utm_medium=ios_app#fragment",
-    });
+  it("uses the first-party post redirect even if loading the destination would be blocked", async () => {
+    const share = "https://www.reddit.com/r/funny/s/AbCdEfGhIj";
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, {
+      status: 302, headers: { location: "/r/funny/comments/abc123/some_title/?utm_source=share#fragment" },
+    }));
+    await expect(resolveRedditShareUrl(share, fetchMock, {}))
+      .resolves.toBe("https://www.reddit.com/r/funny/comments/abc123/some_title/");
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledWith(share, expect.objectContaining({ redirect: "manual", signal: expect.any(AbortSignal) }));
+  });
 
-    await expect(
-      resolveRedditShareUrl(
-        "https://www.reddit.com/r/funny/s/AbCdEfGhIj",
-        fetchMock as any,
-        {}
-      )
-    ).resolves.toBe("https://www.reddit.com/r/funny/comments/abc123/some_title/");
-    expect(fetchMock).toHaveBeenCalledWith(
-      "https://www.reddit.com/r/funny/s/AbCdEfGhIj",
-      { redirect: "follow" }
-    );
+  it("retries first-party resolution via old Reddit when the original host blocks a share", async () => {
+    const share = "https://www.reddit.com/r/funny/s/AbCdEfGhIj";
+    const fetchMock = vi.fn().mockResolvedValueOnce(new Response(null, { status: 403 }))
+      .mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: "https://www.reddit.com/gallery/abc123?utm_source=share" } }));
+    await expect(resolveRedditShareUrl(share, fetchMock, {}))
+      .resolves.toBe("https://www.reddit.com/comments/abc123/");
+    expect(fetchMock).toHaveBeenNthCalledWith(2, "https://old.reddit.com/r/funny/s/AbCdEfGhIj", expect.objectContaining({ redirect: "manual" }));
+  });
+
+  it("does not follow a redirect outside first-party Reddit", async () => {
+    const share = "https://www.reddit.com/r/funny/s/AbCdEfGhIj";
+    const fetchMock = vi.fn().mockImplementation(async () => new Response(null, {
+      status: 302, headers: { location: "https://example.com/other" },
+    }));
+    await expect(resolveRedditShareUrl(share, fetchMock, {})).resolves.toBe(share);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([share, "https://old.reddit.com/r/funny/s/AbCdEfGhIj"]);
   });
 
   it("falls back to original URL when fetch has no final URL", async () => {
-    const fetchMock = vi.fn().mockResolvedValue({ url: "" });
+    const fetchMock = vi.fn().mockImplementation(async () => new Response(null, { status: 403 }));
     const url = "https://www.reddit.com/r/funny/s/AbCdEfGhIj";
 
     await expect(resolveRedditShareUrl(url, fetchMock as any, {})).resolves.toBe(url);
   });
 
   it("passes configured reddit user-agent to share URL fetches", async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      url: "https://www.reddit.com/r/funny/comments/abc123/some_title/",
-    });
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, {
+      status: 302, headers: { location: "/r/funny/comments/abc123/some_title/" },
+    }));
 
     await resolveRedditShareUrl(
       "https://www.reddit.com/r/funny/s/AbCdEfGhIj",
@@ -54,14 +66,22 @@ describe("resolveRedditShareUrl", () => {
 
     expect(fetchMock).toHaveBeenCalledWith(
       "https://www.reddit.com/r/funny/s/AbCdEfGhIj",
-      {
-        redirect: "follow",
+      expect.objectContaining({
+        redirect: "manual",
         headers: {
           "user-agent": "Python:mediarelaybot:v1.0 (by /u/test)",
         },
-      }
+      })
     );
   });
+});
+
+it("shares a versioned cache key across aliases of the same Reddit comment", () => {
+  const modern = "https://www.reddit.com/r/test/comments/abc123/comment/xyz789/?context=3";
+  const traditional = "https://old.reddit.com/comments/abc123/_/xyz789/";
+  expect(redditMediaCacheKey(modern)).toBe(redditMediaCacheKey(traditional));
+  expect(redditMediaCacheKey(modern)).not.toBe(modern);
+  expect(redditMediaCacheKey(modern)).not.toBe(redditMediaCacheKey("https://www.reddit.com/comments/abc123/"));
 });
 
 describe("getRedditFetchHeadersFromEnv", () => {
@@ -157,7 +177,10 @@ describe("getRedditDirectMediaUrls", () => {
     ]);
   });
 
-  it("returns media from the linked reddit comment instead of the parent post", async () => {
+  it.each([
+    "https://www.reddit.com/r/WaterfallDump/comments/1w6b4ql/comment/p7n3qnc/",
+    "https://m.reddit.com/u/WaterfallDump/comments/1w6b4ql/title.with.dot/p7n3qnc/",
+  ])("returns media from the linked reddit comment instead of the parent post: %s", async url => {
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce({
@@ -211,7 +234,7 @@ describe("getRedditDirectMediaUrls", () => {
 
     await expect(
       getRedditDirectMediaUrls(
-        "https://www.reddit.com/r/WaterfallDump/comments/1w6b4ql/comment/p7n3qnc/",
+        url,
         fetchMock as any
       )
     ).resolves.toEqual([

@@ -21,7 +21,7 @@ async function handle(count: number, oversized = false, deliveryFailure = false,
     DownloadTrace, findAllMatches: () => Array.from({ length: count }, (_, i) => ({ url: 'https://x.com/a/status/' + i, pattern: {} })),
     trackChatActivity: () => {}, createTempDir: () => '/tmp/test', cleanupTempDir: () => {}, setInterval: () => 1, clearInterval: () => {},
     logger: createLogger(output, {}), formatLog: (_ctx: unknown, m: string) => m,
-    getCachedMedia, resolveRedditShareUrl, processMediaFiles: async (files: unknown) => files,
+    redditMediaCacheKey: (value: string) => value, getCachedMedia, resolveRedditShareUrl, processMediaFiles: async (files: unknown) => files,
     filterByTelegramLimits: (files: unknown[]) => oversized ? [] : files,
     processUrl: async (_ctx: unknown, _url: string, _pattern: unknown, _dir: string, trace: DownloadTrace, resolvedUrl?: string) => {
       receivedUrls.push(resolvedUrl);

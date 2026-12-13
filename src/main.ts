@@ -12,7 +12,7 @@ import { patterns } from "./patterns";
 import { truncateWithEllipsis } from "./helpers/text";
 import { getGalleryDlCliOptionsFromEnv } from "./helpers/gallerydl";
 import { getYtDlpCliOptionsFromEnv } from "./helpers/ytdlp-options";
-import { getRedditDirectMediaUrls, resolveRedditShareUrl } from "./helpers/reddit";
+import { getRedditComment, getRedditDirectMediaUrls, isRedditShareUrl, redditMediaCacheKey, resolveRedditShareUrl } from "./helpers/reddit";
 import { explainDownloadFailure, isDefinitiveRedditBlock } from "./helpers/downloader-errors";
 import { reactSadOnFailure } from "./helpers/reactions";
 import { getFxTwitterFallback, isFxTwitterUrl } from "./helpers/fxtwitter";
@@ -968,7 +968,10 @@ const processUrl = async (
     logger.verbose(formatLog(ctx, `Resolved Reddit share URL: ${url} -> ${normalizedUrl}`));
   }
 
-  const directRedditMediaUrls = await getRedditDirectMediaUrls(normalizedUrl, undefined, undefined, { alreadyResolved: true });
+  const comment = getRedditComment(normalizedUrl);
+  const unresolvedShare = isRedditShareUrl(normalizedUrl);
+  const directRedditMediaUrls = comment || unresolvedShare ? [] :
+    await getRedditDirectMediaUrls(normalizedUrl, undefined, undefined, { alreadyResolved: true });
   if (directRedditMediaUrls.length > 0) {
     logger.verbose(
       formatLog(
@@ -1006,6 +1009,29 @@ const processUrl = async (
       return undefined;
     }
   };
+
+  if (comment) {
+    // Generic Reddit extractors can return the parent post instead of the comment.
+    try {
+      const direct = await trace.run("reddit-direct", async () => {
+        const urls = await getRedditDirectMediaUrls(normalizedUrl, undefined, undefined, { alreadyResolved: true });
+        return urls.length ? downloadDirectMediaUrls(ctx, urls, tempDir) : undefined;
+      }, result => Boolean(result?.files.length));
+      if (direct?.files.length) return direct;
+    } catch (error) {
+      logger.verbose(formatLog(ctx, `Direct Reddit comment download failed: ${error instanceof Error ? error.name : 'unknown error'}`));
+    }
+    const rescued = await tryVxReddit();
+    if (rescued) return rescued;
+    throw new Error("No downloadable media found in this Reddit comment.");
+  }
+
+  if (unresolvedShare) {
+    // Without a permalink, generic extractors cannot distinguish a comment from its parent.
+    const rescued = await tryVxReddit();
+    if (rescued) return rescued;
+    throw new Error("Could not resolve this Reddit share link. Try the full Reddit permalink.");
+  }
 
   let galleryDlError: Error | undefined;
 
@@ -1170,9 +1196,10 @@ bot.on(message("text"), async (ctx) => {
       const { url, pattern } = matches[0];
       logger.verbose(formatLog(ctx, `Processing URL: ${url}`));
 
-      // Share aliases use the canonical target and pass it through on a cache miss.
+      // Source aliases share a cache key; ambiguous links and comments bypass legacy parent media.
       const cacheUrl = await resolveRedditShareUrl(url);
-      const cached = getCachedMedia(cacheUrl);
+      const cacheKey = redditMediaCacheKey(cacheUrl);
+      const cached = getCachedMedia(cacheKey);
       if (cached && cached.files.length > 0) {
         logger.verbose(formatLog(ctx, `Cache hit for ${url}`));
         const caption = await enrichLinkCaption(cached.caption, url);
@@ -1180,7 +1207,7 @@ bot.on(message("text"), async (ctx) => {
         if (sent) {
           if (caption && caption !== url && caption !== cached.caption) {
             try {
-              updateCachedCaption(cacheUrl, cached.caption, caption);
+              updateCachedCaption(cacheKey, cached.caption, caption);
             } catch (error: any) {
               logger.verbose(formatLog(ctx, `Cache caption update failed: ${error.message}`));
             }
@@ -1218,7 +1245,7 @@ bot.on(message("text"), async (ctx) => {
       if (extractedFiles.length > 0) {
         try {
           setCachedMedia({
-            url: cacheUrl,
+            url: cacheKey,
             files: extractedFiles,
             caption,
             metadata: result.metadata,
