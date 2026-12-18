@@ -1,6 +1,7 @@
 import { spawn } from "child_process";
 import { EventEmitter } from "events";
 import { summarizeProcessFailure } from "./helpers/downloader-errors";
+import { CommandInputBudget, spawnBudgetedDownloader } from "./helpers/command-input";
 
 /**
  * Event emitter for gallery-dl execution, mirrors YtDlpEventEmitter interface
@@ -21,6 +22,7 @@ export class GalleryDlEventEmitter extends EventEmitter {
 export interface GalleryDlOptions {
   /** Timeout in milliseconds. If exceeded, process is killed and error emitted. */
   timeoutMs?: number;
+  budget?: CommandInputBudget;
 }
 
 /**
@@ -34,7 +36,7 @@ export interface GalleryDlOptions {
  * - 'stderr': stderr lines
  */
 export function execGalleryDl(args: string[], options: GalleryDlOptions = {}): GalleryDlEventEmitter {
-  const process = spawn("gallery-dl", args);
+  const process = options.budget ? spawnBudgetedDownloader("gallery-dl", args, options.budget) : spawn("gallery-dl", args);
   const emitter = new GalleryDlEventEmitter(process);
 
   // Handle timeout

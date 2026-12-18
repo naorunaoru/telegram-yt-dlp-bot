@@ -8,7 +8,7 @@ import path from "path";
  */
 export interface CachedFile {
   telegram_file_id: string;
-  file_type: "photo" | "video" | "animation";
+  file_type: "photo" | "video" | "animation" | "audio";
   file_order: number;
   width?: number;
   height?: number;
@@ -159,7 +159,7 @@ export function getCachedMedia(url: string): CachedEntry | null {
     metadata: entry.metadata ? JSON.parse(entry.metadata) : undefined,
     files: files.map((f) => ({
       telegram_file_id: f.telegram_file_id,
-      file_type: f.file_type as "photo" | "video" | "animation",
+      file_type: f.file_type as CachedFile["file_type"],
       file_order: f.file_order,
       width: f.width ?? undefined,
       height: f.height ?? undefined,

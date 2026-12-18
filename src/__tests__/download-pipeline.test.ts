@@ -67,6 +67,21 @@ describe('real processUrl attribution wiring', () => {
     ] });
   });
 
+  it('prefers yt-dlp for audio and falls back when a backend has no usable track', async () => {
+    const processVideo = vi.fn(async () => ({ path: '/tmp/silent.mp4', metadata: {} }));
+    const downloadWithGalleryDl = vi.fn(async () => ({ files: [{ path: '/tmp/sound.mp4' }], metadata: {} }));
+    const { run } = pipeline({ processVideo, downloadWithGalleryDl });
+    const prepare = async (result: { files: Array<{ path: string }> }) => {
+      if (result.files[0].path.includes('silent')) throw new Error('No audio track');
+      return { ...result, files: [{ path: '/tmp/audio.m4a' }] };
+    };
+    const trace = new DownloadTrace();
+    const url = 'https://x.com/a/status/123';
+    const result = await run({}, url, {}, '/tmp', trace, url, 'audio', prepare);
+    expect(result.files).toEqual([{ path: '/tmp/audio.m4a' }]);
+    expect(processVideo.mock.invocationCallOrder[0]).toBeLessThan(downloadWithGalleryDl.mock.invocationCallOrder[0]);
+  });
+
   it('does not log a recovered backend failure at the default level', async () => {
     const output = { log: vi.fn(), warn: vi.fn(), error: vi.fn() };
     const { run } = pipeline({
@@ -240,7 +255,7 @@ describe('Bilibili routing in processUrl', () => {
     const trace = new DownloadTrace();
     await run({}, 'https://b23.tv/BV1YGp163Epg', {}, '/tmp', trace);
     expect(context.downloadWithGalleryDl).not.toHaveBeenCalled();
-    expect(context.processVideo).toHaveBeenCalledWith({}, target, {}, '/tmp');
+    expect(context.processVideo).toHaveBeenCalledWith({}, target, {}, '/tmp', undefined);
     expect(trace.attribution()).toMatchObject({ source: 'yt-dlp', is_fallback: false });
   });
 

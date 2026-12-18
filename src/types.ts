@@ -13,3 +13,6 @@ export type PatternConfig = {
   flags: string[];
   formatMetadata?: (metadata: VideoMetadata, url: string) => string | undefined;
 };
+
+/** An explicit media-command error safe to display in a chat. */
+export class RequestedMediaError extends Error {}

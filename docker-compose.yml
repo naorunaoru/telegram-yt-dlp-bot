@@ -1,6 +1,8 @@
 services:
   media-grabber-bot:
     build: .
+    tmpfs:
+      - /run/downloader-conversions:size=384m,mode=0700,noexec,nosuid,nodev
     env_file:
       - .env
     # Uncomment for VAAPI devices

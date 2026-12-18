@@ -7,7 +7,10 @@ import { DownloadTrace } from '../helpers/download-attribution';
 import { redditMediaCacheKey } from '../helpers/reddit';
 
 const main = readFileSync('src/main.ts', 'utf8');
-const code = ts.transpileModule(main.slice(main.indexOf('const buildCaption ='), main.indexOf('bot.on(message("text")')), {
+const code = ts.transpileModule(main.slice(main.indexOf('const buildCaption ='), main.indexOf('const MEDIA_COMMAND =')), {
+  compilerOptions: { target: ts.ScriptTarget.ES2022 },
+}).outputText;
+const handlerCode = ts.transpileModule(main.slice(main.indexOf('const MEDIA_COMMAND ='), main.indexOf('const registerMediaHandler =')), {
   compilerOptions: { target: ts.ScriptTarget.ES2022 },
 }).outputText;
 const url = 'https://x.com/socialchanger/status/2123146033622380984';
@@ -23,16 +26,11 @@ it('fills an otherwise URL-only caption without replacing the video download', a
 });
 
 it.each([[true, ''], [false, ''], [true, '\n\n(some content could not be downloaded)']])('sends cached media and persists only a recovered caption (available: %s, suffix: %s)', async (available, suffix) => {
-  const start = main.indexOf('bot.on(message("text"), ');
-  const block = main.slice(start, main.indexOf('\nconst initializeBot', start)).trim();
-  const handlerCode = ts.transpileModule(`const handler = ${block.slice('bot.on(message("text"), '.length, -2)};`, {
-    compilerOptions: { target: ts.ScriptTarget.ES2022 },
-  }).outputText;
   const cached = { caption: url + suffix, files: [{ telegram_file_id: 'existing-file' }] };
   const sendCachedMedia = vi.fn(async () => true);
   const updateCachedCaption = vi.fn();
   const processUrl = vi.fn();
-  const handler = runInNewContext(code + handlerCode + '\nhandler;', {
+  const handler = runInNewContext(code + handlerCode + '\nhandleTextMessage;', {
     getXOEmbedText: async () => available ? 'Recovered' : undefined,
     truncateWithEllipsis: (text: string) => text,
     findAllMatches: () => [{ url, pattern: {} }], DownloadTrace,
@@ -51,17 +49,12 @@ it.each([[true, ''], [false, ''], [true, '\n\n(some content could not be downloa
 
 it('ignores a legacy parent-image cache entry for a Reddit share link', async () => {
   const share = 'https://www.reddit.com/r/youll_be_banned/s/Bd5rDiyc6b';
-  const start = main.indexOf('bot.on(message("text"), ');
-  const block = main.slice(start, main.indexOf('\nconst initializeBot', start)).trim();
-  const handlerCode = ts.transpileModule(`const handler = ${block.slice('bot.on(message("text"), '.length, -2)};`, {
-    compilerOptions: { target: ts.ScriptTarget.ES2022 },
-  }).outputText;
   const legacy = new Map([[share, { files: [{ telegram_file_id: 'parent' }] }]]);
   const sendCachedMedia = vi.fn(async () => true);
   const processUrl = vi.fn(async () => ({ files: [{}] }));
   const setCachedMedia = vi.fn();
   const pass = (files: unknown) => files;
-  const handler = runInNewContext(handlerCode + '\nhandler;', {
+  const handler = runInNewContext(handlerCode + '\nhandleTextMessage;', {
     findAllMatches: () => [{ url: share, pattern: {} }], DownloadTrace,
     redditMediaCacheKey, getCachedMedia: (key: string) => legacy.get(key), sendCachedMedia, processUrl,
     processMediaFiles: pass, filterByTelegramLimits: pass, buildCaption: () => share,

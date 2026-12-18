@@ -31,7 +31,7 @@ function setup() {
 }
 
 describe('Telegram media delivery retry wiring', () => {
-  it.each(['photo', 'video', 'album'])('re-uploads complete %s bytes through real Telegraf multipart serialization', async kind => {
+  it.each(['photo', 'video', 'album', 'animation', 'audio'])('re-uploads complete %s bytes through real Telegraf multipart serialization', async kind => {
     const dir = mkdtempSync(path.join(tmpdir(), 'telegram-retry-'));
     const mediaBytes = Buffer.from('test-media-fixture-'.repeat(8192));
     const thumbBytes = Buffer.from('test-thumbnail-fixture');
@@ -40,10 +40,12 @@ describe('Telegram media delivery retry wiring', () => {
     writeFileSync(file, mediaBytes);
     writeFileSync(thumb, thumbBytes);
     const bodies: Buffer[] = [];
+    const endpoints: string[] = [];
     const server = createServer(async (req, res) => {
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
       bodies.push(Buffer.concat(chunks));
+      endpoints.push(req.url!.split('/').pop()!);
       const failed = bodies.length === 1;
       res.writeHead(failed ? 500 : 200, {'content-type': 'application/json'});
       res.end(JSON.stringify(failed ? {ok: false, error_code: 500, description: 'Internal Server Error'} : {ok: true, result: kind === 'album' ? [{id: 1}, {id: 2}] : {id: 1}}));
@@ -56,22 +58,33 @@ describe('Telegram media delivery retry wiring', () => {
       const telegram = new Telegram('123:local-test-only', {apiRoot: `http://127.0.0.1:${address.port}`, agent});
       const ctx = {
         replyWithPhoto: (input: any, options: any) => telegram.sendPhoto(1, input, options),
+        replyWithAudio: (input: any, options: any) => telegram.sendAudio(1, input, options),
+        replyWithAnimation: (input: any, options: any) => telegram.sendAnimation(1, input, options),
         replyWithVideo: (input: any, options: any) => telegram.sendVideo(1, input, options),
         replyWithMediaGroup: (input: any, options: any) => telegram.sendMediaGroup(1, input, options),
       };
-      const files = [{path: file, type: kind === 'photo' ? 'photo' : 'video', size: mediaBytes.length, thumbnailPath: thumb}];
+      const files = [{path: file, type: kind === 'album' ? 'video' : kind, size: mediaBytes.length, thumbnailPath: thumb}];
       if (kind === 'album') files.push({...files[0]});
       await setup().sendMediaAlbum(ctx, files, 5, 'caption');
       expect(bodies).toHaveLength(2);
+      if (kind === 'animation') expect(endpoints).toEqual(['sendAnimation', 'sendAnimation']);
+      if (kind === 'audio') expect(endpoints).toEqual(['sendAudio', 'sendAudio']);
       for (const body of bodies) {
         expect(body.includes(mediaBytes)).toBe(true);
-        if (kind !== 'photo') expect(body.includes(thumbBytes)).toBe(true);
+        if (kind === 'video' || kind === 'album') expect(body.includes(thumbBytes)).toBe(true);
       }
     } finally {
       agent.destroy();
       await new Promise<void>(resolve => server.close(() => resolve()));
       rmSync(dir, {recursive: true, force: true});
     }
+  });
+
+  it('resends a cached audio ID as audio rather than video', async () => {
+    const ctx = { replyWithAudio: vi.fn(async () => {}), replyWithVideo: vi.fn(async () => {}) };
+    expect(await setup().sendCachedMedia(ctx, { files: [{ file_type: 'audio', telegram_file_id: 'audio-id' }] }, 5)).toBe(true);
+    expect(ctx.replyWithAudio).toHaveBeenCalledWith('audio-id', expect.any(Object));
+    expect(ctx.replyWithVideo).not.toHaveBeenCalled();
   });
 
   it('retries a failed video upload with a fresh file payload and thumbnail', async () => {
