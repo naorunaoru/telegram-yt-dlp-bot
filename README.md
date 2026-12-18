@@ -25,6 +25,20 @@ such as `bilibili.com/ru/video/BV...`, and `b23.tv`) use yt-dlp. Short links are
 resolved through first-party HTTPS redirects with a shared five-second deadline.
 If the redirect cannot be verified, use the full video URL.
 
+## Download commands
+
+- `/gif <url>` sends the first convertible video as a silent Telegram animation
+  (H.264 MP4), which you can save to your GIFs.
+- `/audio <url>` sends the first available audio track as an M4A in Telegram’s
+  audio player.
+
+Both commands take one supported link. Pasting a link without a command still
+uses the regular download behavior. The bot uses FFmpeg for conversion; it is
+included in the Docker image. Conversion commands require the size-limited
+tmpfs at `/run/downloader-conversions` from `docker-compose.yml`. In a custom
+deployment, mount that path with a capacity of at most 384 MiB. The mount is
+cleared when the container stops.
+
 ## Bilibili extractor plugin
 
 The Docker image installs a yt-dlp plugin for localized Bilibili paths. It also

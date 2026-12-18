@@ -1,6 +1,7 @@
 import { spawn } from "child_process";
 import { EventEmitter } from "events";
 import { summarizeProcessFailure } from "./helpers/downloader-errors";
+import { CommandInputBudget, spawnBudgetedDownloader } from "./helpers/command-input";
 
 /**
  * Event emitter for yt-dlp execution, mimics yt-dlp-wrap's interface
@@ -22,8 +23,8 @@ export class YtDlpEventEmitter extends EventEmitter {
  * Execute yt-dlp with given arguments
  * Returns an event emitter that emits 'ytDlpEvent', 'error', and 'close' events
  */
-export function execYtDlp(args: string[]): YtDlpEventEmitter {
-  const process = spawn("yt-dlp", args);
+export function execYtDlp(args: string[], budget?: CommandInputBudget): YtDlpEventEmitter {
+  const process = budget ? spawnBudgetedDownloader("yt-dlp", args, budget) : spawn("yt-dlp", args);
   const emitter = new YtDlpEventEmitter(process);
 
   let stdoutBuffer = "";

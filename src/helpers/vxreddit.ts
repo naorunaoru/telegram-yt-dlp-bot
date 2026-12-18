@@ -133,7 +133,7 @@ export const getVxRedditFallback = async (
 /** Download only validated Reddit media; never pass account cookies to a proxy. */
 export const downloadVxRedditMedia = async (
   media: VxRedditMedia[], directory: string,
-  options: { fetchImpl?: typeof fetch } = {}
+  options: { fetchImpl?: typeof fetch; signal?: AbortSignal } = {}
 ): Promise<{ path: string; type: 'photo' | 'video'; size: number }[]> => {
   const files: { path: string; type: 'photo' | 'video'; size: number }[] = [];
   const created: string[] = [];
@@ -144,7 +144,8 @@ export const downloadVxRedditMedia = async (
     for (const item of media.slice(0, MAX_MEDIA)) {
       let current = safeMedia(item.url, item.type);
       if (!current) throw new Error('Unsupported vxreddit media URL');
-      const signal = AbortSignal.timeout(60_000);
+      const timeout = AbortSignal.timeout(60_000);
+      const signal = options.signal ? AbortSignal.any([timeout, options.signal]) : timeout;
       let response: Response | undefined;
       for (let redirects = 0; redirects <= 3; redirects++) {
         response = await (options.fetchImpl || fetch)(current.url, { redirect: 'manual', signal });
