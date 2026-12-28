@@ -4,6 +4,7 @@ import path from 'node:path';
 import { RequestedMediaError } from '../types';
 
 export const COMMAND_MAX_ITEMS = 5;
+export const COMMAND_MAX_GIF_ITEMS = 16;
 export const COMMAND_MAX_FILE_SIZE = '64M';
 export const COMMAND_TEMP_DIR = '/run/downloader-conversions';
 const TMPFS_MAGIC = 0x01021994;
@@ -25,7 +26,7 @@ export class CommandInputBudget {
   private timer: NodeJS.Timeout;
   readonly signal = this.controller.signal;
 
-  constructor(private directory: string, private maxBytes = 160 * 1024 * 1024) {
+  constructor(private directory: string, private maxBytes = 160 * 1024 * 1024, readonly maxItems = COMMAND_MAX_ITEMS) {
     this.timer = setInterval(() => {
       try { this.check(); } catch { /* signaled to the active downloader */ }
     }, 100);

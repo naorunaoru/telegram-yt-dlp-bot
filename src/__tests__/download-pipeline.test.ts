@@ -1,6 +1,8 @@
 import { createLogger } from "../helpers/logger";
 import { isBilibiliShortUrl, isBilibiliVideoUrl } from '../helpers/bilibili';
 import { readFileSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import path from 'node:path';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
@@ -34,6 +36,87 @@ function pipeline(overrides: Record<string, unknown> = {}) {
 }
 
 describe('real processUrl attribution wiring', () => {
+  it('keeps already verified animations if trying another extractor exhausts the budget', async () => {
+    const stop = new AbortController();
+    const reason = new Error('staging limit');
+    const budget = { signal: stop.signal, check: () => stop.signal.throwIfAborted() };
+    const { run } = pipeline({
+      downloadWithGalleryDl: async () => ({ files: [{ path: '/first-only' }], metadata: {}, partialSuccess: true }),
+      processVideo: async () => { stop.abort(reason); throw reason; },
+    });
+    const result = await run({}, 'https://x.com/a/status/123', {}, '/tmp', new DownloadTrace(), undefined, 'gif', async (x: unknown) => x, budget);
+    expect(result).toMatchObject({ files: [{ path: '/first-only' }], partialSuccess: true, verifiedBeforeRecovery: true });
+  });
+
+  it.each(['yt-dlp', 'fxtwitter'])('keeps checked clips when a late %s error occurs before the budget timer fires', async backend => {
+    const stop = new AbortController();
+    const limit = new Error('staging limit');
+    let over = false;
+    const budget = { signal: stop.signal, check() {
+      if (over) stop.abort(limit);
+      stop.signal.throwIfAborted();
+    } };
+    const attempt = vi.fn(async () => { over = true; throw new Error('extractor exited'); });
+    const mirror = backend === 'fxtwitter' ? attempt : vi.fn();
+    const { run } = pipeline({
+      downloadWithGalleryDl: async () => ({ files: [{ path: '/safe-animation' }], metadata: {}, partialSuccess: true }),
+      processVideo: backend === 'yt-dlp' ? attempt : async () => { throw new Error('not supported'); },
+      getFxTwitterFallback: mirror,
+    });
+    const result = await run({}, 'https://x.com/a/status/123', {}, '/tmp', new DownloadTrace(), undefined, 'gif', async (x: unknown) => x, budget);
+    expect(stop.signal.aborted).toBe(true);
+    expect(result).toMatchObject({ files: [{ path: '/safe-animation' }], partialSuccess: true, verifiedBeforeRecovery: true });
+    expect(mirror).toHaveBeenCalledTimes(backend === 'fxtwitter' ? 1 : 0);
+  });
+
+  it('keeps the successful direct attachments when another direct attachment fails', async () => {
+    const clip = { path: '/first-only' };
+    const gallery = vi.fn().mockResolvedValueOnce({ files: [clip], metadata: {} }).mockRejectedValueOnce(new Error('unavailable'));
+    const directCode = ts.transpileModule(main.slice(main.indexOf('const downloadDirectMediaUrls ='), main.indexOf('const processUrl =')), {
+      compilerOptions: { target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    const download = runInNewContext(directCode + '\ndownloadDirectMediaUrls;', { downloadWithGalleryDl: gallery, COMMAND_MAX_GIF_ITEMS: 16 });
+    await expect(download({}, ['https://video.twimg.com/first', 'https://video.twimg.com/second'], '/tmp', {maxItems:16, signal:new AbortController().signal}))
+      .resolves.toMatchObject({ files: [clip], partialSuccess: true });
+  });
+
+  it('tries another extractor when a GIF batch is known to be incomplete', async () => {
+    const { run } = pipeline({
+      downloadWithGalleryDl: async () => ({ files: [{ path: '/first-only' }], metadata: {}, partialSuccess: true }),
+      processVideo: async () => ({ path: '/first', metadata: {}, playlistFiles: [{path:'/first', metadata:{}}, {path:'/second', metadata:{}}] }),
+    });
+    const result = await run({}, 'https://x.com/a/status/123', {}, '/tmp', new DownloadTrace(), undefined, 'gif');
+    expect(result.files.map((file: { path: string }) => file.path)).toEqual(['/first', '/second']);
+    expect(result.partialSuccess).not.toBe(true);
+  });
+
+  it('passes every completed yt-dlp playlist entry with its own metadata into GIF conversion', async () => {
+    const downloadCode = ts.transpileModule(main.slice(main.indexOf('const downloadVideo ='), main.indexOf('const findAllMatches =')), {
+      compilerOptions: { target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    const emitter = new EventEmitter();
+    const execYtDlp = vi.fn(() => {
+      queueMicrotask(() => {
+        emitter.emit('ytDlpEvent', 'metadata', '{"width":320}');
+        emitter.emit('ytDlpEvent', 'filename', '/tmp/first.mp4');
+        emitter.emit('ytDlpEvent', 'metadata', '{"width":640}');
+        emitter.emit('ytDlpEvent', 'filename', '/tmp/second.mp4');
+        emitter.emit('close');
+      });
+      return emitter;
+    });
+    const download = runInNewContext(downloadCode + '\ndownloadVideo;', {
+      path, setTimeout, clearTimeout, execYtDlp, DOWNLOAD_TIMEOUT_MS: 1_000,
+      logger: { verbose() {} }, formatLog: () => '', getYtDlpCliOptionsFromEnv: () => [], process: { env: {} },
+    });
+    const processVideo = (ctx: unknown, url: string, pattern: { flags: string[] }, dir: string, budget: unknown) => download(ctx, url, pattern.flags, dir, budget);
+    const { run } = pipeline({ processVideo });
+    const url = 'https://x.com/a/status/123';
+    const result = await run({}, url, { flags: ['--yes-playlist', '--playlist-items', '1:16'] }, '/tmp', new DownloadTrace(), url, 'gif');
+    expect(result.files.map(({ path, width }: { path: string; width: number }) => [path, width])).toEqual([['/tmp/first.mp4', 320], ['/tmp/second.mp4', 640]]);
+    expect(execYtDlp.mock.calls[0]).toEqual(expect.arrayContaining([expect.arrayContaining([expect.stringContaining('%(autonumber)')])]));
+  });
+
   it.each([true, false])('does not run parent-post extractors on unresolved share links (mirror succeeds: %s)', async rescued => {
     const share = 'https://www.reddit.com/r/youll_be_banned/s/Bd5rDiyc6b';
     const photo = { path: '/tmp/comment.jpg', type: 'photo', size: 100 };

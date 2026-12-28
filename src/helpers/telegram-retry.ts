@@ -1,6 +1,7 @@
 interface RetryOptions {
   sleep?: (delayMs: number) => Promise<void>;
   onRetry?: (code: number, retry: number, delayMs: number) => void;
+  rateLimit?: boolean;
 }
 
 export function isTelegramServerError(error: unknown): boolean {
@@ -18,9 +19,13 @@ export async function withTelegramRetry<T>(send: () => Promise<T>, options: Retr
     try {
       return await send();
     } catch (error) {
-      if (!isTelegramServerError(error) || retry >= 3) throw error;
-      const delayMs = 1000 * 2 ** retry;
-      options.onRetry?.((error as { response: { error_code: number } }).response.error_code, retry + 1, delayMs);
+      const response = (error as { response?: { error_code?: unknown; parameters?: { retry_after?: unknown } } } | null)?.response;
+      const seconds = response?.parameters?.retry_after;
+      const rateLimited = options.rateLimit && response?.error_code === 429 && typeof seconds === 'number'
+        && Number.isInteger(seconds) && seconds >= 1 && seconds <= 30;
+      if ((!rateLimited && !isTelegramServerError(error)) || retry >= 3) throw error;
+      const delayMs = rateLimited ? seconds! * 1000 : 1000 * 2 ** retry;
+      options.onRetry?.(response!.error_code as number, retry + 1, delayMs);
       await sleep(delayMs);
     }
   }
