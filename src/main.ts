@@ -7,8 +7,8 @@ import { message } from "telegraf/filters";
 import fs from "fs";
 import path from "path";
 import { spawn } from "child_process";
-import { convertRequestedMedia } from "./helpers/requested-media";
-import { CommandInputBudget, COMMAND_MAX_ITEMS, COMMAND_MAX_FILE_SIZE, createCommandTempDir } from "./helpers/command-input";
+import { convertRequestedAnimations, convertRequestedMedia } from "./helpers/requested-media";
+import { CommandInputBudget, COMMAND_MAX_GIF_ITEMS, COMMAND_MAX_FILE_SIZE, createCommandTempDir } from "./helpers/command-input";
 import { isBilibiliShortUrl, isBilibiliVideoUrl, resolveBilibiliShortUrl } from "./helpers/bilibili";
 
 import { logger } from "./helpers/logger";
@@ -29,6 +29,7 @@ import {
   initCache,
   getCachedMedia,
   setCachedMedia,
+  invalidateCachedFile,
   updateCachedCaption,
   CachedFile,
   CachedEntry,
@@ -146,12 +147,15 @@ interface DownloadResult {
   files: MediaFile[];
   metadata: VideoMetadata;
   partialSuccess?: boolean;
+  verifiedBeforeRecovery?: boolean;
   caption?: string;
 }
 
 interface VideoDownloadResult {
   path: string;
   metadata: VideoMetadata;
+  playlistFiles?: Array<{ path: string; metadata: VideoMetadata }>;
+  partialSuccess?: boolean;
 }
 
 /**
@@ -473,7 +477,7 @@ const downloadWithGalleryDl = async (
         "--Print",
         "after:{_path}",
         "--write-metadata",
-        ...(budget ? ["--range", `1-${COMMAND_MAX_ITEMS}`, "--filesize-max", COMMAND_MAX_FILE_SIZE, "--limit-rate", "16M"] : []),
+        ...(budget ? ["--range", `1-${budget.maxItems}`, "--filesize-max", COMMAND_MAX_FILE_SIZE, "--limit-rate", "16M"] : []),
         url,
       ],
       { timeoutMs: budget ? undefined : DOWNLOAD_TIMEOUT_MS, budget }
@@ -601,13 +605,15 @@ const downloadVideo = async (
   budget?: CommandInputBudget,
 ): Promise<VideoDownloadResult> => {
   // Use per-request temp directory with unique filename
+  const playlist = flags.includes("--yes-playlist");
   const outputPath = path.join(
     tempDir,
-    `video-${Date.now()}-${Math.random().toString(36).substring(7)}`
+    `video-${Date.now()}-${Math.random().toString(36).substring(7)}${playlist ? '-%(autonumber)03d.%(ext)s' : ''}`
   );
 
   let actualOutputPath: string | undefined;
   let metadata: VideoMetadata = {};
+  const playlistFiles: NonNullable<VideoDownloadResult["playlistFiles"]> = [];
 
   return new Promise((resolve, reject) => {
     logger.verbose(formatLog(ctx, `Downloading video from URL: ${url}`));
@@ -639,6 +645,9 @@ const downloadVideo = async (
 
       if (eventType === "filename") {
         actualOutputPath = eventData.trim();
+        if (playlist && actualOutputPath && !playlistFiles.some(file => file.path === actualOutputPath)) {
+          playlistFiles.push({ path: actualOutputPath, metadata });
+        }
       } else if (eventType === "metadata") {
         try {
           metadata = JSON.parse(eventData);
@@ -652,7 +661,8 @@ const downloadVideo = async (
       clearTimeout(timeout);
       logger.verbose(formatLog(ctx, `Download error: ${error}`));
       // No need to clean up individual files - tempDir cleanup handles it
-      reject(error);
+      if (playlistFiles.length > 0 && !budget?.signal.aborted) resolve({ ...playlistFiles[0], playlistFiles, partialSuccess: true });
+      else reject(error);
     });
 
     download.on("close", () => {
@@ -662,7 +672,7 @@ const downloadVideo = async (
         return;
       }
       logger.verbose(formatLog(ctx, "Download completed"));
-      resolve({ path: actualOutputPath, metadata });
+      resolve(playlistFiles.length ? { ...playlistFiles[0], playlistFiles } : { path: actualOutputPath, metadata });
     });
   });
 };
@@ -774,17 +784,41 @@ const extractFileIdFromMessage = (
  */
 const retryTelegramSend = <T>(method: string, send: () => Promise<T>): Promise<T> =>
   withTelegramRetry(send, {
+    rateLimit: method.startsWith("sendAnimation"),
     onRetry: (code, retry, delayMs) => {
       // Log metadata only: Telegram error objects can contain tokens and upload payloads.
       logger.warn(`${method}: Telegram ${code}; retry ${retry}/3 in ${delayMs}ms`);
     },
   });
 
+const waitForAnimationSlot = () => new Promise(resolve => setTimeout(resolve, 1100));
+
 const sendCachedMedia = async (
   ctx: Context,
   cached: CachedEntry,
-  replyToMessageId: number
+  replyToMessageId: number,
+  onInvalid?: (fileId: string) => void,
 ): Promise<boolean> => {
+  if (cached.files.length && cached.files.every(file => file.file_type === "animation")) {
+    for (const [index, file] of cached.files.entries()) {
+      if (index > 0) await waitForAnimationSlot();
+      try {
+        await retryTelegramSend("sendAnimation (cached)", () => ctx.replyWithAnimation(file.telegram_file_id, {
+          caption: index === 0 ? cached.caption : undefined,
+          reply_to_message_id: replyToMessageId,
+        } as any));
+      } catch (error: any) {
+        const description = String(error?.response?.description ?? error?.message ?? '');
+        if (error?.response?.error_code === 400 && /file[_ ](id|identifier|reference)|wrong remote file/i.test(description)) {
+          onInvalid?.(file.telegram_file_id);
+          if (index === 0) return false;
+        }
+        // A lost response could already have delivered this animation: never replay the batch.
+        throw error;
+      }
+    }
+    return true;
+  }
   try {
     const { files, caption } = cached;
 
@@ -802,11 +836,6 @@ const sendCachedMedia = async (
           caption,
           reply_to_message_id: replyToMessageId,
         } as any));
-      } else if (file.file_type === "animation") {
-        await retryTelegramSend("sendAnimation (cached)", () => ctx.replyWithAnimation(file.telegram_file_id, {
-          caption,
-          reply_to_message_id: replyToMessageId,
-        } as any));
       } else {
         await retryTelegramSend("sendVideo (cached)", () => ctx.replyWithVideo(file.telegram_file_id, {
           caption,
@@ -816,6 +845,7 @@ const sendCachedMedia = async (
       }
       return true;
     }
+
 
     // Multiple files - send as album(s)
     const chunks = chunkArray(files, MAX_MEDIA_GROUP);
@@ -915,6 +945,15 @@ const sendMediaAlbum = async (
     return extractedFiles;
   }
 
+  if (files.every(file => file.type === "animation")) {
+    for (const [index, file] of files.entries()) {
+      if (index > 0) await waitForAnimationSlot();
+      const [cached] = await sendMediaAlbum(ctx, [file], replyToMessageId, index === 0 ? caption : undefined);
+      if (cached) extractedFiles.push({ ...cached, file_order: index });
+    }
+    return extractedFiles;
+  }
+
   // Multiple files - send as album(s)
   const chunks = chunkArray(files, MAX_MEDIA_GROUP);
   let fileIndex = 0;
@@ -969,17 +1008,24 @@ const downloadDirectMediaUrls = async (
   budget?: CommandInputBudget,
 ): Promise<DownloadResult | undefined> => {
   const files: DownloadResult["files"] = [];
+  let partialSuccess = Boolean(budget && mediaUrls.length > budget.maxItems);
 
-  for (const mediaUrl of budget ? mediaUrls.slice(0, COMMAND_MAX_ITEMS) : mediaUrls) {
-    const result = await downloadWithGalleryDl(ctx, mediaUrl, tempDir, budget);
-    files.push(...result.files);
+  for (const mediaUrl of budget ? mediaUrls.slice(0, budget.maxItems) : mediaUrls) {
+    try {
+      const result = await downloadWithGalleryDl(ctx, mediaUrl, tempDir, budget);
+      files.push(...result.files);
+      partialSuccess ||= Boolean(result.partialSuccess);
+    } catch (error) {
+      if (!budget || budget.maxItems !== COMMAND_MAX_GIF_ITEMS || budget.signal.aborted) throw error;
+      partialSuccess = true;
+    }
   }
 
   if (files.length === 0) {
     return undefined;
   }
 
-  return { files, metadata: {} as VideoMetadata };
+  return { files, metadata: {} as VideoMetadata, ...(partialSuccess && { partialSuccess }) };
 };
 
 /**
@@ -997,10 +1043,43 @@ const processUrl = async (
   budget?: CommandInputBudget,
 ): Promise<DownloadResult> => {
   let preparationError: unknown;
+  let bestPartial: DownloadResult | undefined;
+  const canTryFallback = (): boolean => {
+    try { budget?.check(); }
+    catch (error) {
+      if (bestPartial && budget?.signal.aborted) return false;
+      throw error;
+    }
+    return true;
+  };
+  const savedPartial = () => {
+    if (!bestPartial) return undefined;
+    // Detect an overage that happened after the last interval tick. Only return
+    // files that passed conversion and the budget check before recovery started.
+    canTryFallback();
+    return { ...bestPartial, verifiedBeforeRecovery: true };
+  };
+  const accept = (result: DownloadResult | undefined): result is DownloadResult => {
+    if (!result?.files.length) return false;
+    if (mode !== "gif") return true;
+    if (!result.partialSuccess && (!bestPartial || result.files.length > bestPartial.files.length)) {
+      trace.select(result);
+      return true;
+    }
+    if (!bestPartial || result.files.length > bestPartial.files.length) {
+      trace.select(result);
+      bestPartial = { ...result, partialSuccess: true };
+    }
+    return false;
+  };
   const ready = async <T extends DownloadResult | undefined>(result: T): Promise<T | DownloadResult> => {
     budget?.check();
     if (!result || !prepare || !result.files.length) return result;
-    try { return await prepare(result); }
+    try {
+      const prepared = await prepare(result);
+      if (mode === "gif") budget?.check();
+      return prepared;
+    }
     catch (error) { preparationError = error; throw error; }
   };
   const normalizedUrl = resolvedUrl ?? await resolveRedditShareUrl(url);
@@ -1022,7 +1101,7 @@ const processUrl = async (
 
     try {
       const directResult = await trace.run("reddit-direct", async () => ready(await downloadDirectMediaUrls(ctx, directRedditMediaUrls, tempDir, budget)), result => Boolean(result?.files.length));
-      if (directResult) {
+      if (accept(directResult)) {
         return directResult;
       }
     } catch (error: any) {
@@ -1035,7 +1114,7 @@ const processUrl = async (
   // At most one provider attempt per URL, whether tried early or after yt-dlp.
   let vxRedditAttempted = false;
   const tryVxReddit = async (): Promise<DownloadResult | undefined> => {
-    budget?.check();
+    if (!canTryFallback()) return undefined;
     if (vxRedditAttempted || process.env.VXREDDIT_FALLBACK_ENABLED === "false" || !isVxRedditSupported(normalizedUrl)) return undefined;
     vxRedditAttempted = true;
     try {
@@ -1043,7 +1122,7 @@ const processUrl = async (
         const fallback = await getVxRedditFallback(normalizedUrl);
         if (!fallback) return undefined;
         const files = await downloadVxRedditMedia(
-          budget ? fallback.media.slice(0, COMMAND_MAX_ITEMS) : fallback.media,
+          budget ? fallback.media.slice(0, budget.maxItems) : fallback.media,
           tempDir, budget ? { signal: budget.signal } : undefined,
         );
         return files.length ? ready({ files, metadata: {} as VideoMetadata, caption: fallback.caption }) : undefined;
@@ -1061,19 +1140,23 @@ const processUrl = async (
         const urls = await getRedditDirectMediaUrls(normalizedUrl, undefined, undefined, { alreadyResolved: true });
         return urls.length ? ready(await downloadDirectMediaUrls(ctx, urls, tempDir, budget)) : undefined;
       }, result => Boolean(result?.files.length));
-      if (direct?.files.length) return direct;
+      if (accept(direct)) return direct;
     } catch (error) {
       logger.verbose(formatLog(ctx, `Direct Reddit comment download failed: ${error instanceof Error ? error.name : 'unknown error'}`));
     }
     const rescued = await tryVxReddit();
-    if (rescued) return rescued;
+    if (accept(rescued)) return rescued;
+    const partial = savedPartial();
+    if (partial) return partial;
     throw preparationError ?? new Error("No downloadable media found in this Reddit comment.");
   }
 
   if (unresolvedShare) {
     // Without a permalink, generic extractors cannot distinguish a comment from its parent.
     const rescued = await tryVxReddit();
-    if (rescued) return rescued;
+    if (accept(rescued)) return rescued;
+    const partial = savedPartial();
+    if (partial) return partial;
     throw preparationError ?? new Error("Could not resolve this Reddit share link. Try the full Reddit permalink.");
   }
 
@@ -1087,10 +1170,12 @@ const processUrl = async (
     }
     logger.verbose(formatLog(ctx, `${mode === "audio" || bilibiliShort || bilibiliVideo ? "Using" : "Falling back to"} yt-dlp for ${downloadUrl}`));
     return trace.run("yt-dlp", async () => {
-      const { path: videoPath, metadata } = await processVideo(ctx, downloadUrl, pattern, tempDir, budget);
-      const { size } = fs.statSync(videoPath);
-      return ready({ files: [{ path: videoPath, type: getMediaType(videoPath), size,
-        width: metadata.width, height: metadata.height }], metadata });
+      const video = await processVideo(ctx, downloadUrl, pattern, tempDir, budget);
+      const files = (video.playlistFiles ?? [video]).map(({ path: videoPath, metadata }) => ({
+        path: videoPath, type: getMediaType(videoPath), size: fs.statSync(videoPath).size,
+        width: metadata.width, height: metadata.height,
+      }));
+      return ready({ files, metadata: video.metadata, partialSuccess: video.partialSuccess });
     }, result => result.files.length > 0);
   };
 
@@ -1104,7 +1189,7 @@ const processUrl = async (
   if (!bilibiliShort && !bilibiliVideo) {
     try {
       const result = await trace.run("gallery-dl", async () => ready(await downloadWithGalleryDl(ctx, normalizedUrl, tempDir, budget)), result => result.files.length > 0);
-      if (result.files.length > 0) {
+      if (accept(result)) {
         return result;
       }
     } catch (error: any) {
@@ -1115,22 +1200,25 @@ const processUrl = async (
       if (isDefinitiveRedditBlock(normalizedUrl, galleryDlError.message)) {
         logger.verbose(formatLog(ctx, "Reddit access denied; trying vxReddit before another native extractor"));
         const rescued = await tryVxReddit();
-        if (rescued) return rescued;
+        if (accept(rescued)) return rescued;
       }
     }
   }
 
   try {
     if (earlyYtDlpError) throw earlyYtDlpError;
-    return await tryYtDlp();
+    if (!canTryFallback()) return savedPartial()!;
+    const result = await tryYtDlp();
+    if (accept(result)) return result;
+    throw new Error("yt-dlp did not return a complete animation batch");
   } catch (error: any) {
     const ytDlpError = error instanceof Error ? error : new Error(String(error));
     const preferredError = explainDownloadFailure(normalizedUrl, ytDlpError.message);
 
     const vxRedditRescue = await tryVxReddit();
-    if (vxRedditRescue) return vxRedditRescue;
+    if (accept(vxRedditRescue)) return vxRedditRescue;
 
-    if (process.env.FXTWITTER_FALLBACK_ENABLED !== "false" && isFxTwitterUrl(normalizedUrl)) {
+    if (canTryFallback() && process.env.FXTWITTER_FALLBACK_ENABLED !== "false" && isFxTwitterUrl(normalizedUrl)) {
       try {
         const rescued = await trace.run("fxtwitter", async () => {
           const fxTwitter = await getFxTwitterFallback(normalizedUrl, {
@@ -1156,7 +1244,7 @@ const processUrl = async (
           }
           return undefined;
         }, result => Boolean(result?.files.length));
-        if (rescued) return rescued;
+        if (accept(rescued)) return rescued;
       } catch (fxTwitterError: any) {
         logger.verbose(
           formatLog(
@@ -1167,6 +1255,8 @@ const processUrl = async (
       }
     }
 
+    const partial = savedPartial();
+    if (partial) return partial;
     if (preparationError) throw preparationError;
     if (galleryDlError) {
       const galleryHint = explainDownloadFailure(normalizedUrl, galleryDlError.message);
@@ -1261,12 +1351,17 @@ const handleTextMessage = async (ctx: TextContext) => {
       // Source aliases share a cache key; ambiguous links and comments bypass legacy parent media.
       const cacheUrl = await resolveRedditShareUrl(url);
       const sourceKey = redditMediaCacheKey(cacheUrl);
-      const cacheKey = mode ? `${mode}:v1:${sourceKey}` : sourceKey;
+      const cacheKey = mode ? `${mode}:${mode === "gif" ? "v2" : "v1"}:${sourceKey}` : sourceKey;
       const cached = getCachedMedia(cacheKey);
       if (cached && cached.files.length > 0) {
         logger.verbose(formatLog(ctx, `Cache hit for ${url}`));
         const caption = await enrichLinkCaption(cached.caption, url);
-        const sent = await sendCachedMedia(ctx, { ...cached, caption }, ctx.message.message_id);
+        const sent = mode === "gif"
+          ? await sendCachedMedia(ctx, { ...cached, caption }, ctx.message.message_id, fileId => {
+            try { invalidateCachedFile(cacheKey, fileId); }
+            catch { logger.warn("Failed to invalidate a stale animation file ID."); }
+          })
+          : await sendCachedMedia(ctx, { ...cached, caption }, ctx.message.message_id);
         if (sent) {
           if (caption && caption !== url && caption !== cached.caption) {
             try {
@@ -1281,23 +1376,39 @@ const handleTextMessage = async (ctx: TextContext) => {
         logger.verbose(formatLog(ctx, `Cache invalid for ${url}, re-downloading`));
       }
 
+      const gifTarget = mode === "gif" ? new URL(url) : undefined;
+      let singleYoutubeUrl: string | undefined;
+      if (gifTarget && /(^|\.)(?:youtube\.com|youtu\.be|youtube\.googleapis\.com)$/i.test(gifTarget.hostname)) {
+        gifTarget.searchParams.delete('list');
+        gifTarget.searchParams.delete('index');
+        singleYoutubeUrl = gifTarget.toString();
+      }
       const downloadPattern = mode ? {
         ...pattern,
         flags: [
-          ...pattern.flags, "--no-playlist", "--playlist-items", "1", "--max-filesize", COMMAND_MAX_FILE_SIZE,
+          ...pattern.flags,
+          ...(mode === "gif" && !singleYoutubeUrl
+            ? ["--yes-playlist", "--playlist-items", `1:${COMMAND_MAX_GIF_ITEMS}`]
+            : ["--no-playlist", "--playlist-items", "1"]),
+          "--max-filesize", COMMAND_MAX_FILE_SIZE,
           ...(!pattern.flags.includes("--limit-rate") ? ["--limit-rate", "16M"] : []),
           ...(mode === "audio" ? ["--no-embed-thumbnail", "-f", "bestaudio/best[acodec!=none]"] : []),
         ],
       } : pattern;
-      const budget = mode ? new CommandInputBudget(tempDir) : undefined;
+      const gifMaxItems = mode === "gif" ? (singleYoutubeUrl ? 1 : COMMAND_MAX_GIF_ITEMS) : 0;
+      const budget = mode ? new CommandInputBudget(tempDir, undefined, gifMaxItems || undefined) : undefined;
       let result: DownloadResult;
       try {
-        result = await processUrl(ctx, url, downloadPattern, tempDir, traces[0], cacheUrl, mode,
-          mode && (async (result) => ({
-            ...result,
-            files: [await convertRequestedMedia(result.files, mode, tempDir, MAX_VIDEO_SIZE)],
-          })), budget);
-        budget?.check();
+        result = await processUrl(ctx, url, downloadPattern, tempDir, traces[0], singleYoutubeUrl ?? cacheUrl, mode,
+          mode && (async (result) => {
+            if (mode === "gif") {
+              const animations = await convertRequestedAnimations(result.files.slice(0, gifMaxItems), tempDir, MAX_VIDEO_SIZE, budget?.signal);
+              return { ...result, files: animations.files, partialSuccess: result.partialSuccess || animations.partialSuccess || result.files.length > gifMaxItems };
+            }
+            return { ...result, files: [await convertRequestedMedia(result.files, mode, tempDir, MAX_VIDEO_SIZE)] };
+          }), budget);
+        // A recovery attempt can be cancelled after an earlier batch was converted and checked.
+        if (!result.verifiedBeforeRecovery) budget?.check();
       } catch (error) {
         budget?.signal.throwIfAborted();
         throw error;
@@ -1327,7 +1438,7 @@ const handleTextMessage = async (ctx: TextContext) => {
       const extractedFiles = await sendMediaAlbum(ctx, validFiles, ctx.message.message_id, caption);
 
       // Cache the file_ids for future requests
-      if (extractedFiles.length > 0) {
+      if (extractedFiles.length > 0 && (mode !== "gif" || (!result.partialSuccess && extractedFiles.length === validFiles.length))) {
         try {
           setCachedMedia({
             url: cacheKey,

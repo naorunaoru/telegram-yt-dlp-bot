@@ -22,6 +22,7 @@ function setup() {
     path, fs: { createReadStream: vi.fn(() => ({ consumed: false })) },
     withTelegramRetry: (send: () => Promise<unknown>, options: object) => withTelegramRetry(send, { ...options, sleep }),
     isTelegramServerError, logger: createLogger({ log: vi.fn(), warn: vi.fn(), error: vi.fn() }, {}),
+    setTimeout: (callback: () => void) => callback(),
     formatLog: (_ctx: unknown, text: string) => text,
     MAX_MEDIA_GROUP: 10,
     chunkArray: (items: unknown[], size: number) => Array.from({length: Math.ceil(items.length / size)}, (_, i) => items.slice(i * size, (i + 1) * size)),
@@ -78,6 +79,57 @@ describe('Telegram media delivery retry wiring', () => {
       await new Promise<void>(resolve => server.close(() => resolve()));
       rmSync(dir, {recursive: true, force: true});
     }
+  });
+
+  it('sends multiple fresh animations separately and retains cache order', async () => {
+    const { sendMediaAlbum } = setup();
+    const upload = vi.fn().mockResolvedValueOnce({ id: 11 }).mockResolvedValueOnce({ id: 22 });
+    const album = vi.fn().mockResolvedValue([]);
+    const files = ['/tmp/one.mp4', '/tmp/two.mp4'].map(path => ({ path, type: 'animation', size: 1 }));
+    const cached = await sendMediaAlbum({ replyWithAnimation: upload, replyWithMediaGroup: album }, files, 5, 'caption');
+    expect(album).not.toHaveBeenCalled();
+    expect(upload.mock.calls.map(([media, options]) => [media.source, options.caption])).toEqual([['/tmp/one.mp4', 'caption'], ['/tmp/two.mp4', undefined]]);
+    expect(cached).toEqual([{ telegram_file_id: '11', file_order: 0 }, { telegram_file_id: '22', file_order: 1 }]);
+  });
+
+  it('replays multiple cached animations with sendAnimation', async () => {
+    const { sendCachedMedia } = setup();
+    const animation = vi.fn().mockResolvedValue({});
+    const album = vi.fn().mockResolvedValue([]);
+    const files = ['first', 'second'].map(telegram_file_id => ({ telegram_file_id, file_type: 'animation' }));
+    expect(await sendCachedMedia({ replyWithAnimation: animation, replyWithMediaGroup: album }, { files, caption: 'caption' }, 5)).toBe(true);
+    expect(album).not.toHaveBeenCalled();
+    expect(animation.mock.calls.map(([id, options]) => [id, options.caption])).toEqual([['first', 'caption'], ['second', undefined]]);
+  });
+
+  it('does not re-download a cached batch after some animations were already sent', async () => {
+    const { sendCachedMedia } = setup();
+    const invalid = { response: { error_code: 400 }, message: 'invalid file ID' };
+    const animation = vi.fn().mockResolvedValueOnce({}).mockRejectedValueOnce(invalid);
+    const files = ['first', 'second'].map(telegram_file_id => ({ telegram_file_id, file_type: 'animation' }));
+    await expect(sendCachedMedia({ replyWithAnimation: animation }, { files }, 5)).rejects.toBe(invalid);
+    expect(animation).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not replay the first cached animation after a lost response', async () => {
+    const { sendCachedMedia } = setup();
+    const error = new Error('connection reset after writing');
+    const animation = vi.fn().mockRejectedValueOnce(error);
+    const files = ['first', 'second'].map(telegram_file_id => ({ telegram_file_id, file_type: 'animation' }));
+    await expect(sendCachedMedia({ replyWithAnimation: animation }, { files }, 5)).rejects.toBe(error);
+    expect(animation).toHaveBeenCalledOnce();
+  });
+
+  it('resumes at the rate-limited animation without resending the accepted prefix', async () => {
+    const { sendMediaAlbum, sleep } = setup();
+    const rateLimit = { response: { error_code: 429, parameters: { retry_after: 2 } } };
+    const animation = vi.fn().mockResolvedValueOnce({ id: 1 }).mockRejectedValueOnce(rateLimit)
+      .mockResolvedValueOnce({ id: 2 }).mockResolvedValueOnce({ id: 3 });
+    const files = ['first', 'second', 'third'].map(path => ({ path, type: 'animation', size: 1 }));
+    const out = await sendMediaAlbum({ replyWithAnimation: animation }, files, 5);
+    expect(animation.mock.calls.map(([media]) => media.source)).toEqual(['first', 'second', 'second', 'third']);
+    expect(sleep).toHaveBeenCalledWith(2000);
+    expect(out.map((file: { telegram_file_id: string }) => file.telegram_file_id)).toEqual(['1', '2', '3']);
   });
 
   it('resends a cached audio ID as audio rather than video', async () => {

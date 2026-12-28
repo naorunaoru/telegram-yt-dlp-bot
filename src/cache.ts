@@ -173,6 +173,13 @@ export function updateCachedCaption(url: string, previous: string | undefined, c
     .run(caption, url, previous ?? null);
 }
 
+/** Invalidate a stale file ID without removing a concurrently refreshed entry. */
+export function invalidateCachedFile(url: string, fileId: string): void {
+  db?.prepare(`DELETE FROM cache_entries WHERE url = ? AND EXISTS (
+    SELECT 1 FROM media_files WHERE url = cache_entries.url AND telegram_file_id = ?
+  )`).run(url, fileId);
+}
+
 /** Store cached media for a URL, overwriting any existing entry for it. */
 export function setCachedMedia(params: SetCachedMediaParams): void {
   const database = getDb();
